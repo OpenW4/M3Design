@@ -17,6 +17,7 @@ pub mod control;
 mod control_hooks;
 pub mod cook;
 mod cook_progress;
+mod credits_data;
 mod data_colors; // P3(views-w9): vw.A1
 pub mod data_root;
 #[cfg(not(target_arch = "wasm32"))]
@@ -98,6 +99,8 @@ pub use material_craft_app::StartOptions;
 pub use materialcraft_engine::eval::now_ms;
 #[cfg(not(target_arch = "wasm32"))]
 pub use materialcraft_render::configure_material_device;
+#[cfg(windows)]
+pub use materialcraft_render::configure_windows_dxc;
 pub use state::UiState;
 #[cfg(not(target_arch = "wasm32"))]
 pub use user_directory::user_dir;
