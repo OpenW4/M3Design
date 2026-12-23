@@ -24,7 +24,7 @@ L3  engine    Session (open packages, active graph, selection, 2D/3D view state,
 L3  render    the 3D view: BVH ray casts, the height output displacing a subdivided mesh, the
               OpenPBR Surface model and simpler shaders with prefiltered IBL + SH diffuse, point
               lights with shadows, alpha transparency (layered ray compositing) and an alpha
-              channel view, ACES or plain sRGB tone mapping; procedural environments.
+              channel view, ACES or plain sRGB tone mapping; image-based lighting and backgrounds from bundled EXRs.
               Native Vulkan compute for eligible blurs, directional warps and connected grayscale Switch blends
 L4  automation MCP server (rmcp), JSON-lines RPC (stdio/TCP with token), bridge client, workspace sandbox
 L5  ui-egui   the egui shell: docking (craft-ui), graph editor, library, properties, 2D/3D views,
@@ -187,10 +187,13 @@ Ordinary project saves copy resource bytes alongside the package, and byte-only 
 Unavailable resources retain their reference and missing state. Font resources first load their
 embedded data or their file relative to the SBS package, including user-supplied `cour.ttf`.
 Only a missing font uses `sbs://resources/LiberationMono-Regular.ttf`. The same precedence applies
-to direct Text font references and unresolved package font references; a blank reference keeps the
-built-in stroke font. Empty embedded data and empty files do not hide later font sources. If the
+to direct Text font references and unresolved package font references; a blank reference leaves the background untouched. Empty embedded data and empty files do not hide later font sources. If the
 fallback is also unavailable, the original SBS font name and reference remain available for repair.
-Resource loading and round trips preserve these fonts; the Text cook does not yet rasterize external fonts.
+The Text cook rasterizes resolved package fonts. Selecting the built-in stroke font stores the
+explicit `materialcraft://font/stroke` reference in the model. A MaterialCraft SBS extension
+preserves this option on reopen. To share visible lettering across applications, assign a package font.
+Older MaterialCraft builds that predate this extension may discard the explicit stroke-font choice
+when resaving SBS or MaterialCraft archives. Keep the original file when exchanging with such builds.
 
 The formats build reads Liberation Mono Regular and its OFL notice from the optional
 `CRAFT_FONTS_DIR/fonts/latin-manifest.txt` catalog, verifies its checksum, and embeds only that
@@ -313,6 +316,28 @@ with a three-part numeric app release in `formatVersion` writes that schema revi
 Other imported format headers carry through subsequent saves. `updaterVersion` records the
 workspace release that wrote the file.
 
+A release number in a linked SBS header opens quietly. Saving the source itself
+corrects the header. A MaterialCraft archive save also writes the corrected headers
+of its bundled copies. Opening or saving a caller leaves external files untouched.
+
+The loader tries the saved path first. For a missing external package it tries
+the same filename beside the referring file, then the same stem with the other
+project extension (`.sbs` or `.mcraft`). Package reads use the caller's access rules
+and shared dependency read budget. A library link keeps its `.sbs` spelling when
+the underlying file is a `.mcraft` archive. A relative asset can also be found
+beside its owner. Inside a `.mcraft` archive, a missing member can match a unique filename
+elsewhere in that archive. A member reference never falls back to a disk file.
+Reloading replaces the archive's private members so a cached copy cannot hide a
+broken link.
+
+A substitute package must provide every referenced graph with the right kind.
+An exact graph path wins. A graph that moved to another folder can be found by
+its unique identifier. A successful repair stays in memory until the referring
+package is saved. Missing, unreadable or ambiguous links leave the affected
+instances disconnected and report a warning on open. Cached connectors and
+wires remain available for repair. Opening a partial project does not relax
+the checks on the root document, archive entries or saving missing content.
+
 Every user-visible action is a `CommandSpec` (`engine/src/*_cmds.rs`): id, label, menu, shortcut,
 params doc, `enabled`, `run`. The UI calls them through `MaterialCraftApp::run`; the CLI, the JSON
 control channel and MCP dispatch the same ids. `Session::edit` snapshots the package before running
@@ -353,9 +378,6 @@ adjust source ownership; package replacement clears old assignments.
 indices stay stable as choices are added; renderable channels remain a separate capability.
 Explorer and canvas node labels share display formatting without rewriting identifiers. Explorer
 lists every graph input/output, and graph drops dispatch the existing material assignment command.
-
-`crates/ui-egui/tests/snapshot.rs` renders the real UI offscreen with egui_kittest + wgpu for visual
-checks and README screenshots.
 
 The regular and function canvases separate drawing, geometry, navigation and input handling.
 Shared modules own node cards, selection and annotation gestures. The regular canvas borrows the

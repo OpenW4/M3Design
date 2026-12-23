@@ -70,7 +70,8 @@ where
         outln!(err, "error: {argument} is the MaterialCraft Nightly GUI's protocol; this tool has no such channel");
         return 2;
     }
-    // Help and the version (`help`, `-h`, `<subcommand> --help`, `-V`) come back as errors too.
+
+    // Clap also returns help and version requests through its error path
     let cli = match parse(&args) {
         Ok(cli) => cli,
         Err(e) => {
@@ -84,6 +85,7 @@ where
             };
         }
     };
+
     match dispatch(cli.command, out, err) {
         Ok(()) => 0,
         Err(e) => {
@@ -99,8 +101,8 @@ fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Resul
         Command::Publish(a) => publish(&a, out),
         Command::Commands(a) => commands(&a, out),
         Command::Nodes(a) => nodes(&a, out),
-        Command::Run(a) => run_command(&a, out),
-        Command::Batch(a) => batch(&a, out),
+        Command::Run(a) => run_command(&a, out, err),
+        Command::Batch(a) => batch(&a, out, err),
         Command::New(a) => new(&a, out),
         Command::Cook(a) => cook(&a, out),
         Command::Export(a) => export(&a, out),
@@ -168,35 +170,47 @@ fn nodes(a: &NodesArgs, out: &mut dyn Write) -> Result<(), CliError> {
     Ok(())
 }
 
-fn run_command(a: &RunArgs, out: &mut dyn Write) -> Result<(), CliError> {
-    let mut h = open(&a.input, false)?;
-    print(out, &h.command_run(&a.id, a.params.clone().unwrap_or(Value::Null))?)?;
-    if let Some(path) = &a.output {
-        h.save(Some(unicode(path)?))?;
+fn save_warnings(reply: &Value, err: &mut dyn Write) {
+    for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        outln!(err, "warning: {warning}");
     }
+}
+
+fn run_command(args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let mut headless = open(&args.input, false)?;
+
+    print(out, &headless.command_run(&args.id, args.params.clone().unwrap_or(Value::Null))?)?;
+
+    if let Some(path) = &args.output {
+        save_warnings(&headless.save(Some(unicode(path)?))?, err);
+    }
+
     Ok(())
 }
 
-fn batch(a: &BatchArgs, out: &mut dyn Write) -> Result<(), CliError> {
-    let text = std::fs::read_to_string(&a.script).map_err(|source| CliError::File { path: a.script.clone(), source })?;
+fn batch(args: &BatchArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+    let text = std::fs::read_to_string(&args.script).map_err(|source| CliError::File { path: args.script.clone(), source })?;
     let script: Value = serde_json::from_str(&text).map_err(CliError::Script)?;
     let (input, steps, save) = match &script {
-        Value::Array(s) => ("sample", s.clone(), None),
+        Value::Array(steps) => ("sample", steps.as_slice(), None),
         obj => (
             obj.get("open").and_then(Value::as_str).unwrap_or("sample"),
-            obj.get("steps").and_then(Value::as_array).cloned().unwrap_or_default(),
+            obj.get("steps").and_then(Value::as_array).map_or(&[][..], Vec::as_slice),
             obj.get("save").and_then(Value::as_str),
         ),
     };
-    let mut h = open(Path::new(input), true)?;
-    let report = h.batch(&steps);
+
+    let mut headless = open(Path::new(input), true)?;
+    let report = headless.batch(steps);
     print(out, &report)?;
     if !report["failed"].is_null() {
         return Err(CliError::BatchStopped);
     }
+
     if let Some(path) = save {
-        h.save(Some(path))?;
+        save_warnings(&headless.save(Some(path))?, err);
     }
+
     Ok(())
 }
 
@@ -225,7 +239,8 @@ fn cook_parameters(graph: &GraphArgs, set: &[Assignment], inputs: &[Assignment],
 
 fn cook(a: &CookArgs, out: &mut dyn Write) -> Result<(), CliError> {
     let mut h = open(&a.input, false)?;
-    // A material (`--full` with it is refused by the parser) cooks at its own size
+
+    // A material cooks at its own size because the parser rejects `--full`
     if published(&a.input) || a.size.is_some() || !a.inputs.is_empty() || a.preset.is_some() {
         print(out, &h.command_run("material.cook", cook_parameters(&a.graph, &a.set, &a.inputs, a.size, a.preset.as_deref()))?)?;
     } else {
@@ -235,21 +250,36 @@ fn cook(a: &CookArgs, out: &mut dyn Write) -> Result<(), CliError> {
     Ok(())
 }
 
-fn export(a: &ExportArgs, out: &mut dyn Write) -> Result<(), CliError> {
-    let mut h = open(&a.input, false)?;
-    let mut p = cook_parameters(&a.graph, &a.set, &a.inputs, a.size, a.preset.as_deref());
-    // clap's group makes one of DIR and --out required, and keeps them from being both.
-    let Some(dir) = a.out.as_deref().or(a.dir.as_deref()) else { return Ok(()) };
-    p["dir"] = json!(unicode(dir)?);
-    p["format"] = json!(a.format);
-    p["depth"] = json!(a.depth);
-    p["pattern"] = json!(a.pattern);
-    p["profile"] = json!(a.profile.map(|profile| profile.name()));
-    p["normalFormat"] = json!(a.normal_format.map(|format| format.name()));
-    if let Some(scale) = a.displacement_scale.and_then(serde_json::Number::from_f64) {
-        p["displacementScale"] = scale.into();
+fn export(args: &ExportArgs, out: &mut dyn Write) -> Result<(), CliError> {
+    let mut headless = open(&args.input, false)?;
+    let mut params = cook_parameters(&args.graph, &args.set, &args.inputs, args.size, args.preset.as_deref());
+
+    // Clap requires exactly one of the output directory and `--out`
+    let Some(directory) = args.out.as_deref().or(args.dir.as_deref()) else { return Ok(()) };
+    if !args.output_id.is_empty() && args.profile == Some(args::Profile::Materialx) {
+        let document = directory.join("material.mtlx");
+        if document.try_exists().map_err(|source| CliError::File { path: document.clone(), source })? {
+            return Err(CliError::ExistingMaterial(document));
+        }
     }
-    print(out, &h.export(&p)?)?;
+
+    params["dir"] = json!(unicode(directory)?);
+    params["format"] = json!(args.format);
+    params["depth"] = json!(args.depth);
+    params["pattern"] = json!(args.pattern);
+    if !args.output_id.is_empty() {
+        params["outputs"] = json!(args.output_id);
+    }
+    if !args.color_space.is_empty() {
+        params["colorSpaces"] = Value::Object(args.color_space.iter().map(|entry| (entry.id.clone(), json!(entry.value))).collect());
+    }
+    params["profile"] = json!(args.profile.map(|profile| profile.name()));
+    params["normalFormat"] = json!(args.normal_format.map(|format| format.name()));
+    if let Some(scale) = args.displacement_scale.and_then(serde_json::Number::from_f64) {
+        params["displacementScale"] = scale.into();
+    }
+
+    print(out, &headless.export(&params)?)?;
     Ok(())
 }
 
@@ -281,6 +311,7 @@ fn workspace(roots: &RootArgs) -> Result<Filesystem, CliError> {
     if roots.read_root.is_none() && roots.write_root.is_none() {
         return Ok(Filesystem::Denied);
     }
+
     Ok(Filesystem::Workspace(AuthorizedWorkspace::new(roots.read_root.as_deref(), roots.write_root.as_deref())?))
 }
 
@@ -303,9 +334,11 @@ fn mcp(a: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
                 if when_closed.is_some() {
                     return Err(CliError::WhenClosedWithoutWindow);
                 }
+
                 if a.roots.read_root.is_none() || a.roots.write_root.is_none() {
                     return Err(CliError::HeadlessRootsMissing);
                 }
+
                 MaterialCraftMcp::headless(Headless::new(Headless::default_session(), workspace(&a.roots)?))
             }
         }
@@ -317,8 +350,9 @@ fn mcp(a: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
 /// closed-app override, the app beside this CLI to start, and the command's roots for a session
 /// without the window.
 fn live_config(a: &McpArgs, dir: std::path::PathBuf, when_closed: Option<WhenAppClosed>) -> Result<LiveConfig, CliError> {
-    // Roots that can't be opened stop the start, before the server answers anything
+    // Validate both roots before the server can answer requests
     workspace(&a.roots)?;
+
     let mut config = LiveConfig::new(dir);
     config.when_closed = when_closed;
     config.read_root = a.roots.read_root.clone();
@@ -331,7 +365,7 @@ fn serve(a: &ServeArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let h = Arc::new(Mutex::new(Headless::new(Headless::default_session(), workspace(&a.roots)?)));
     match a.port {
         Some(port) => {
-            // Bind first: a port in use must not replace its server's token file, and port 0's token file is named after the port actually picked
+            // Bind first to preserve a busy port's token file and name an ephemeral port's token correctly
             let listener = rpc::bind_tcp(port)?;
             let addr = listener.local_addr().map_err(CliError::Serve)?;
             let (token, file) = server_token(addr.port())?;

@@ -1,4 +1,4 @@
-use materialcraft_engine::{Session, command_specs, execute, sample_session};
+use materialcraft_engine::{Session, View3d, command_specs, execute, sample_session};
 use serde_json::{Value, json};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -533,22 +533,37 @@ fn view3d_target_is_validated_clamped_and_reset() {
     assert_eq!(s.view3d.target, [0.0; 3]);
 }
 
-/// The height output rises out of the mesh by default; depth and level are clamped and reset with the scene.
+/// The displacement controls clamp their ranges and resetting the scene restores neutral mid-gray.
 #[test]
 fn view3d_height_depth_and_level_are_clamped_and_reset() {
     let mut s = sample_session();
-    assert_eq!(s.view3d.height_level, 0.0, "the relief rises out of the surface by default");
+    assert_eq!((s.view3d.height_scale_factor(), s.view3d.height_level, s.view3d.tessellation), (1.0, 0.5, 1.0));
     assert!(s.view3d.height_scale > 0.0);
 
     let view = run(&mut s, "view.3d", json!({"heightScale": 0.1, "heightLevel": 0.5}));
     assert_eq!((view["heightScale"].as_f64(), view["heightLevel"].as_f64()), (Some(0.1f32 as f64), Some(0.5)));
+
     run(&mut s, "view.3d", json!({"heightScale": 9.0, "heightLevel": -3.0}));
     assert_eq!((s.view3d.height_scale, s.view3d.height_level), (0.5, 0.0));
+
     run(&mut s, "view.3d", json!({"heightLevel": 7.0}));
     assert_eq!(s.view3d.height_level, 1.0);
 
+    run(&mut s, "view.3d", json!({"heightScaleFactor": 20.0, "tessellation": 24}));
+    assert_eq!((s.view3d.height_scale_factor(), s.view3d.tessellation), (10.0, 8.0));
+
+    run(&mut s, "view.3d", json!({"heightScaleFactor": -1.0, "tessellation": 0}));
+    assert_eq!((s.view3d.height_scale_factor(), s.view3d.tessellation), (0.0, 1.0));
+
+    // The midpoint is geometric, so 1.45 is closer to 2 by ratio even though it is below 1.5
+    for (given, expected) in [(-1e300, 1.0), (1e300, 8.0), (1.45, 2.0), (3.0, 4.0)] {
+        run(&mut s, "view.3d", json!({"tessellation": given}));
+        assert_eq!(s.view3d.tessellation, expected, "tessellation {given}");
+        assert!(View3d::TESSELLATIONS.contains(&(s.view3d.tessellation as u32)));
+    }
     run(&mut s, "view.3d.reset", json!({}));
-    assert_eq!(s.view3d.height_level, 0.0);
+
+    assert_eq!((s.view3d.height_scale_factor(), s.view3d.height_level, s.view3d.tessellation), (1.0, 0.5, 1.0));
 }
 
 #[test]

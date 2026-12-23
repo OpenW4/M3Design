@@ -47,7 +47,7 @@ pub use library_drag::LibraryDrag;
 pub use navigation::{add_entry_in_view, add_node_near_selection};
 use node_search::NodeSearch;
 // The card metrics are `pub(crate)`, and every reader is in this crate.
-pub(crate) use node_kind::{NODE_W, node_header, paint_dot, port_y};
+pub(crate) use node_kind::{NODE_W, node_header, paint_dot, paint_title, port_y};
 pub use node_style::{node_label, shows_preview};
 pub use port_hit::PortHit;
 /// The shared widget numbers cards by row. Navigation can resolve its key without searching every card.
@@ -80,7 +80,12 @@ mod psd_entry;
 mod psd_export_action;
 pub(crate) mod psd_exporter;
 mod psd_layer;
+mod quick_group;
+mod quick_group_landing;
+mod quick_group_target;
+mod quick_layout;
 mod quick_node_tile;
+pub(crate) use quick_layout::QuickLayout;
 mod quick_strip;
 mod quick_strip_plan;
 mod quick_strip_widths;

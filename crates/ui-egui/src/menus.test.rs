@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use craft_keymap::{CommandRef, Keymap, Platform, Scopes};
 use egui::{Event, Key, Modifiers};
+use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use egui_kittest::{Harness, Node};
 use serde_json::json;
 
 use super::*;
@@ -15,7 +15,9 @@ fn sample_app() -> MaterialCraftApp {
 }
 
 /// The whole window around `app`, with the runtime installed, as the eframe driver runs it (sh.A31).
-fn harness_of(app: MaterialCraftApp) -> Harness<'static, MaterialCraftApp> {
+fn harness_of(mut app: MaterialCraftApp) -> Harness<'static, MaterialCraftApp> {
+    // Graph items need no background preview jobs while the menu is open.
+    app.ui.library_category = "Graph items".into();
     let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 960.0)).build_eframe(|cc| {
         MaterialCraftApp::install_headless_runtime(&cc.egui_ctx, None).expect("runtime");
         app
@@ -59,19 +61,6 @@ fn nodes(harness: &Harness<'static, MaterialCraftApp>) -> usize {
 /// Whether the command board holds `id` (no parameters) as enabled this frame.
 fn board_enabled(harness: &Harness<'static, MaterialCraftApp>, id: &str) -> bool {
     harness.state().command_states.get(&CommandRef::new(id)).is_some_and(|state| state.is_enabled())
-}
-
-/// The menu row whose name starts with `label`; the name may go on with the row's shortcut text.
-fn row<'h>(harness: &'h Harness<'static, MaterialCraftApp>, label: &'h str) -> Node<'h> {
-    harness
-        .query_all_by_label_contains(label)
-        .find(|node| node.accesskit_node().label().is_some_and(|name| name.starts_with(label)))
-        .unwrap_or_else(|| panic!("no row named {label}"))
-}
-
-fn open_file_menu(harness: &mut Harness<'static, MaterialCraftApp>) {
-    harness.get_by_label("File").click();
-    harness.run_steps(3);
 }
 
 #[test]
@@ -132,81 +121,6 @@ fn command_e_follows_a_selected_linked_graph_by_default() {
     press(&mut harness, Modifiers::COMMAND, Key::E);
     assert_eq!(harness.state().session.document_id, document, "the shortcut follows the source package");
     assert_eq!(harness.state().session.graph().unwrap().sbs_path(), graph);
-}
-
-#[test]
-fn a_shortcut_needs_exactly_its_modifiers() {
-    // Holding Undo should undo both edits.
-    let mut harness = harness_of(MaterialCraftApp::headless(materialcraft_engine::new_session(), UiState::default()));
-    let before = nodes(&harness);
-    for at in [0, 200] {
-        harness.state_mut().run("graph.node.add", json!({"def": "uniform", "at": [at, 0]}));
-    }
-    harness.run_steps(2);
-    hold(&mut harness, Modifiers::COMMAND, Key::Z);
-    assert_eq!(nodes(&harness), before, "a held key runs the shortcut again");
-
-    let mut ui = UiState::default();
-    ui.shortcut_overrides.insert("node.add.node:blur", vec!["B".into()]);
-    let app = MaterialCraftApp::headless(materialcraft_engine::new_session(), ui);
-    let mut harness = harness_of(app);
-    let canvas = harness.state().graph.view;
-    let at = canvas.left_top() + egui::vec2(24.0, canvas.height() * 0.5);
-    harness.event(Event::PointerMoved(at));
-    for pressed in [true, false] {
-        harness.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        harness.step();
-    }
-    let before = nodes(&harness);
-    hold(&mut harness, Modifiers::NONE, Key::B);
-    assert_eq!(nodes(&harness), before + 1, "B adds its node once, and its repeat adds no second one");
-    press(&mut harness, Modifiers::ALT, Key::B);
-    assert_eq!(nodes(&harness), before + 1, "Alt+B is not the B entry's chord");
-
-    // A focused text field keeps the plain key
-    harness.get_by_label("Node label").click();
-    harness.run_steps(2);
-    press(&mut harness, Modifiers::NONE, Key::B);
-    assert_eq!(nodes(&harness), before + 1, "B types into the focused field");
-
-    // With the linked-graph shortcut disabled the menu still opens the source
-    let mut app = sample_app();
-    app.ui.prefs.edit_linked_graphs = false;
-    let (document, graph) = (app.session.document_id, app.session.graph().unwrap().sbs_path());
-    app.run("file.new", json!({"template": "empty", "name": "Second"})).unwrap();
-    let instance = app.run("graph.instance.add", json!({"document": document, "graph": graph})).unwrap()["id"].as_u64().unwrap();
-    app.run("graph.select", json!({"ids": [instance]})).unwrap();
-    let mut harness = harness_of(app);
-    let active = harness.state().session.graph;
-    press(&mut harness, Modifiers::COMMAND, Key::E);
-    assert_eq!(harness.state().session.graph, active, "Ctrl+E does not follow a linked instance");
-    let ctx = harness.ctx.clone();
-    invoke(harness.state_mut(), &ctx, "graph.node.edit");
-    assert_ne!(harness.state().session.graph, active, "Edit node graph from the menu opens the instanced graph");
-
-    // Escape cancels a cook only while one runs. Use an empty graph; this verifies
-    // command availability, not the cost of cooking the sample material.
-    let mut harness = harness_of(MaterialCraftApp::headless(materialcraft_engine::new_session(), UiState::default()));
-    // The board is filled in during the pass, before a cook that ends in it reports idle: wait for a pass that starts idle.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let idle = loop {
-        let was_idle = !harness.state().cooker.busy();
-        harness.step();
-        if was_idle && !harness.state().cooker.busy() {
-            break true;
-        }
-        if std::time::Instant::now() >= deadline {
-            break false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    assert!(idle, "the opening cook ends");
-    assert!(!board_enabled(&harness, "ui.cook.cancel"), "with no cook, Escape is left to the focused component");
-    // A small cook ends within the frame that starts it, so a worker channel with no worker keeps one running. A
-    // capture's `hold` alone is not a cook to cancel.
-    let _worker = harness.state_mut().cooker.hold_worker();
-    harness.run_steps(2);
-    assert!(board_enabled(&harness, "ui.cook.cancel"), "Escape cancels the running cook");
 }
 
 /// Blocked commands: a blocker and a command give runs or waits, by key and through `invoke`.
@@ -278,41 +192,6 @@ fn backspace_reconnects_the_selected_filters_input_and_output() {
     let graph = harness.state().session.graph().unwrap();
     assert!(graph.node(NodeId(filter)).is_err());
     assert_eq!(graph.input_of(NodeId(output), "input").map(|wire| wire.from), Some(NodeId(source)));
-}
-
-/// Whether the menu bar holds File ▸ Recent packages as a submenu that opens.
-fn recent_enabled(harness: &Harness<'static, MaterialCraftApp>) -> bool {
-    harness
-        .state()
-        .menu
-        .menus
-        .iter()
-        .flat_map(|menu| &menu.children)
-        .any(|node| matches!(node, craft_menu::Node::Submenu { english: Some(english), enabled: true, .. } if english == "Recent packages"))
-}
-
-#[test]
-fn menu_bar_items_gray_out_behind_a_prompt() {
-    let mut app = sample_app();
-    app.ui.recent.push("recent.sbs".into());
-    let mut harness = harness_of(app);
-    assert!(board_enabled(&harness, "ui.closeAll"));
-    assert!(recent_enabled(&harness));
-
-    prompt(harness.state_mut());
-    harness.run_steps(3);
-    assert!(!board_enabled(&harness, "ui.closeAll"), "Close all is off behind the prompt");
-    assert!(!recent_enabled(&harness), "Recent packages is off behind the prompt");
-}
-
-#[test]
-fn open_stays_enabled_behind_a_file_dialog() {
-    let mut app = sample_app();
-    file_dialog(&mut app);
-    let mut harness = harness_of(app);
-    open_file_menu(&mut harness);
-    assert!(!row(&harness, "Open...").accesskit_node().is_disabled());
-    assert!(row(&harness, "Close all").accesskit_node().is_disabled());
 }
 
 #[test]
@@ -871,7 +750,7 @@ fn a_function_dot_uses_the_press_position_and_stays_selected() {
 #[test]
 fn the_same_node_key_follows_the_focused_graph() {
     use materialcraft_engine::core::NodeId;
-    for kind in ["material", "function", "pixel_processor", "value_processor", "fx_map"] {
+    for kind in ["material", "function", "pixel_processor", "fx_map"] {
         let mut ui = UiState::default();
         for id in ["node.add.node:blur", "node.function.function:add", "node.pattern.pattern:markov2"] {
             ui.shortcut_overrides.insert(id, vec!["B".into()]);

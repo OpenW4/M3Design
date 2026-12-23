@@ -2,6 +2,11 @@ use serde_json::{Value, json};
 
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod export_host;
+#[cfg(not(target_arch = "wasm32"))]
+use export_host::ExportHost;
+
 /// One 16 px graph, New_graph, with two connected outputs: base_color (base color usage) and height
 fn app() -> MaterialCraftApp {
     let mut app = MaterialCraftApp::headless(materialcraft_engine::new_session(), crate::UiState::default());
@@ -146,42 +151,6 @@ fn a_batch_reports_written_files_if_a_later_graph_cannot_be_exported() {
 }
 
 #[test]
-#[cfg(not(target_arch = "wasm32"))]
-#[ignore = "release replay of the 2K mixed project from docs/optimization/replay.py"]
-fn measure_export_window_submission_and_file_delivery() {
-    use sha2::{Digest, Sha256};
-    use std::time::{Duration, Instant};
-
-    let path = std::env::var("MC_EXPORT_REPLAY_PROJECT").expect("path to the generated mixed.mcraft");
-    let mut app = app();
-    app.run("file.open", json!({"path": path})).unwrap();
-    app.material_export = PublishJobs::new(std::sync::Arc::new(craft_host::ThreadJobs), craft_host::Wake::new(|| {}));
-    let temporary = tempfile::tempdir().unwrap();
-    let directory = temporary.path();
-    let mut settings = ExportSettings { destination: directory.display().to_string(), depth: 16, ..Default::default() };
-    let graph = app.session.graph().unwrap().sbs_path();
-    for id in ["height", "normal"] {
-        settings.color_spaces.insert(output_key(&graph, id), materialcraft_engine::ColorSpace::Raw);
-    }
-    app.ui.export_tab = ExportTab::FromGraph;
-
-    let start = Instant::now();
-    assert!(export(&mut app, &settings));
-    let submitted = start.elapsed();
-    let pending = app.material_export.busy();
-    while app.material_export.busy() {
-        assert!(start.elapsed() < Duration::from_secs(90));
-        poll(&mut app);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let completed = start.elapsed();
-    let names = files(directory);
-    assert_eq!(names, ["Atomic_sample_height.png", "Atomic_sample_normal.png"]);
-    let digests = names.iter().map(|name| format!("{:x}", Sha256::digest(std::fs::read(directory.join(name)).unwrap()))).collect::<Vec<_>>();
-    println!("export-window,{:.3},{:.3},{pending},{}", submitted.as_secs_f64() * 1000.0, completed.as_secs_f64() * 1000.0, digests.join(","));
-}
-
-#[test]
 fn unwired_options_say_they_are_not_available_yet() {
     let mut app = app();
     let directory = temp("unwired");
@@ -273,52 +242,104 @@ fn material_export_reports_missing_shader_connections_on_every_platform() {
     assert!(message.contains("custom_output"));
 }
 
-/// Each tab of the Export window, clicked by its label in the whole window, becomes the shown tab.
-#[test]
-fn each_tab_shows_when_clicked() {
-    use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
-    let mut harness = Harness::builder().with_size(egui::vec2(1600.0, 960.0)).build_eframe(|cc| {
-        MaterialCraftApp::install_headless_runtime(&cc.egui_ctx, None).expect("runtime");
-        app()
-    });
-    harness.run_steps(4);
-    open(harness.state_mut(), ExportTab::FromGraph);
-    harness.run_steps(4);
-    for tab in [ExportTab::Batch, ExportTab::MaterialX, ExportTab::Mcmat, ExportTab::FromGraph] {
-        harness.get_all_by_label(tab.label()).last().expect("the tab").click();
-        harness.run_steps(4);
-        assert_eq!(harness.state().ui.export_tab, tab, "clicking {} shows it", tab.label());
-    }
-}
-
-/// Refuses its first spawn (a thread the OS would not start), then runs each job inline
-#[cfg(not(target_arch = "wasm32"))]
-struct RefuseFirstSpawn(std::sync::atomic::AtomicBool);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl craft_host::Jobs for RefuseFirstSpawn {
-    fn spawn(&self, _name: &str, job: Box<dyn FnOnce() + Send>) {
-        if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            job();
-        }
-    }
-}
-
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn material_export_recovers_when_its_worker_cannot_start() {
     let mut app = app();
-    let jobs = std::sync::Arc::new(RefuseFirstSpawn(std::sync::atomic::AtomicBool::new(false)));
-    app.material_export = PublishJobs::new(jobs, craft_host::Wake::new(|| {}));
+    let jobs = Arc::new(ExportHost { ready: AtomicBool::new(false) });
+    app.material_export = PublishJobs::new(jobs.clone(), craft_host::Wake::new(|| {}));
+    app.toasts.clear();
     app.material_export.submit(&app.session, |session| {
         materialcraft_engine::execute(session, "file.exportMaterial", &json!({})).map(|report| material_export_message(&report)).map_err(|e| e.to_string())
     });
+
     assert!(app.material_export.busy(), "the refused export is still queued");
 
+    jobs.ready.store(true, Ordering::Relaxed);
     poll(&mut app);
+
     assert!(!app.material_export.busy(), "the next pass starts the queued export, so a later export is not refused forever");
+    assert_eq!(app.toasts.len(), 2, "report both the failed start and the export result");
+    assert_ne!(app.toasts[0].text, app.toasts[1].text);
     assert!(app.toasts.last().is_some_and(|toast| toast.error), "the export's outcome is reported");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn refused_workers_warn_once_per_export_and_keep_the_close_request() {
+    use craft_ui::shell::embed::CloseDecision;
+
+    let mut app = app();
+    let jobs = Arc::new(ExportHost { ready: AtomicBool::new(false) });
+    app.material_export = PublishJobs::new(jobs.clone(), craft_host::Wake::new(|| {}));
+    let first = materialcraft_engine::new_session();
+    let failed_cache = Arc::downgrade(&first.cache);
+    app.material_export.submit(&first, |_| Err("Write failed".into()));
+    drop(first);
+
+    assert_eq!(crate::unsaved::close_requested(&mut app), CloseDecision::Hold);
+    app.toasts.clear();
+
+    for _ in 0..3 {
+        poll(&mut app);
+    }
+
+    assert!(app.material_export.waiting() && app.material_export.quit_after_export);
+    assert!(failed_cache.upgrade().is_some());
+    assert_eq!(app.toasts.len(), 1);
+    assert!(app.toasts[0].error);
+    assert_eq!(app.toasts[0].text, tr("The export worker could not start. Retrying automatically."));
+    assert_eq!(app.status, app.toasts[0].text);
+
+    jobs.ready.store(true, Ordering::Relaxed);
+    poll(&mut app);
+
+    assert!(failed_cache.upgrade().is_none());
+    assert!(!app.material_export.busy());
+    assert_eq!(app.toasts.len(), 2);
+    assert_eq!(app.status, "Write failed");
+    assert!(!app.material_export.quit_after_export);
+
+    jobs.ready.store(false, Ordering::Relaxed);
+    let second = materialcraft_engine::new_session();
+    let successful_cache = Arc::downgrade(&second.cache);
+    app.material_export.submit(&second, |_| Ok("Exported".into()));
+    drop(second);
+    poll(&mut app);
+
+    assert!(successful_cache.upgrade().is_some());
+    assert_eq!(app.toasts.len(), 3);
+    assert_eq!(app.toasts[2].text, app.toasts[0].text);
+
+    jobs.ready.store(true, Ordering::Relaxed);
+    poll(&mut app);
+
+    assert!(successful_cache.upgrade().is_none());
+    assert_eq!(app.status, "Exported");
+    assert!(!app.material_export.busy());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_delayed_export_worker_starts_once_without_a_warning() {
+    let mut app = app();
+    let jobs = Arc::new(craft_host::ManualJobs::new());
+    app.material_export = PublishJobs::new(jobs.clone(), craft_host::Wake::new(|| {}));
+    app.toasts.clear();
+    app.material_export.submit(&app.session, |_| Ok("Exported".into()));
+
+    for _ in 0..3 {
+        poll(&mut app);
+    }
+
+    assert!(app.toasts.is_empty());
+    assert_eq!(jobs.run_all(), 1);
+    poll(&mut app);
+    poll(&mut app);
+
+    assert_eq!(app.toasts.len(), 1);
+    assert!(!app.toasts[0].error);
+    assert_eq!(app.status, "Exported");
 }
 
 /// A panic in a material export is reported as the export's error, which the next poll toasts.

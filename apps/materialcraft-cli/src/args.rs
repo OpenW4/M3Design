@@ -1,6 +1,9 @@
 //! The command line as clap derive types. Values arrive typed, so the commands never validate a
 //! string; what clap can't say alone is a [`UsageError`], printed and exited like clap's own.
 
+mod bad_output_space;
+
+use bad_output_space::BadOutputSpace;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -11,8 +14,12 @@ use materialcraft_automation::agents::WhenAppClosed;
 use materialcraft_automation::security::{TOKEN_ENV, validate_token};
 use serde_json::{Value, json};
 
-/// The end of the top-level `--help`: how single commands and batches cook, then the exit status.
+/// The end of the top-level `--help`: library lookup, cooking and exit status.
 const AFTER_HELP: &str = concat!(
+    "Library graphs (`sbs://` links) load from MATERIALCRAFT_SBS_DIR=<dir> if set, else assets/sbs beside\n",
+    "the executable if it exists, else the build's source checkout. The built-in copy is used when the\n",
+    "default folder is missing. A missing referenced graph can produce a load warning (including in successful\n",
+    "info output). An explicitly configured missing directory prevents library lookup.\n\n",
     "Single commands cook on the CPU by default. Batches and servers select eligible GPU filters automatically.\n",
     "Set MATERIALCRAFT_COMPUTE=auto to enable automatic selection for one command, gpu to prefer eligible GPU\n",
     "filters even on smaller jobs, or cpu to force CPU cooking.\n\n",
@@ -210,7 +217,7 @@ pub(crate) struct NewArgs {
     pub(crate) name: Option<String>,
 }
 
-/// `<id>=<value>`, from `--set` or `--input`.
+/// `<id>=<value>`, from `--set`, `--input` or `--color-space`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Assignment {
     pub(crate) id: String,
@@ -369,7 +376,13 @@ pub(crate) struct ExportArgs {
     /// Bits per channel
     #[arg(long, value_name = "BITS", value_parser = depth)]
     pub(crate) depth: Option<u32>,
-    /// Output size: pixels, or WIDTHxHEIGHT
+    /// Export only this output identifier (repeat for more). Defaults to all connected outputs
+    #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub(crate) output_id: Vec<String>,
+    /// Override one output's encoding with srgb, linear or raw (repeat for other outputs)
+    #[arg(long, value_name = "ID=SPACE", value_parser = output_space)]
+    pub(crate) color_space: Vec<Assignment>,
+    /// Longer side in pixels or WIDTHxHEIGHT. Defaults to the authored dimensions
     #[arg(long, value_name = "PX|WxH")]
     pub(crate) size: Option<Size>,
     /// File name pattern, such as `$(graph)_$(identifier)`
@@ -384,6 +397,12 @@ pub(crate) struct ExportArgs {
     /// Scales MaterialX displacement (1)
     #[arg(long, value_name = "UNITS", requires = "profile", value_parser = displacement_scale)]
     pub(crate) displacement_scale: Option<f64>,
+}
+
+fn output_space(s: &str) -> Result<Assignment, BadOutputSpace> {
+    let (id, space) = s.rsplit_once('=').filter(|(id, _)| !id.is_empty()).ok_or(BadOutputSpace)?;
+    let space = materialcraft_engine::ColorSpace::from_id(space).ok_or(BadOutputSpace)?;
+    Ok(Assignment { id: id.to_owned(), value: space.id().to_owned() })
 }
 
 /// `--format`: the engine's image extensions, spelt as its request accepts them (`.PNG` is `png`).
@@ -559,6 +578,10 @@ pub(crate) enum UsageError {
     HeadlessRootsMissing,
     #[error("--displacement-scale scales MaterialX displacement: pass --profile materialx with it")]
     DisplacementNeedsMaterialx,
+    #[error("--color-space names `{0}`, which was not selected with --output-id")]
+    UnselectedOutput(String),
+    #[error("--color-space was given more than once for `{0}`")]
+    DuplicateOutputSpace(String),
     #[error("--node is for the 2D view: pass --view 2d")]
     NodeNeedsTwoD,
     #[error("{flag} is for the 3D view, and --view 2d renders one node's output")]
@@ -574,7 +597,8 @@ impl UsageError {
     /// The clap error, printed with the usage and exited with 2 like clap's own.
     pub(crate) fn into_clap(self, subcommand: &str) -> clap::Error {
         let mut command = crate::command();
-        // Built, so a subcommand's usage names the program: `materialcraft-cli run`.
+
+        // Build the command so subcommand usage includes the program name
         command.build();
         let mut command = command.find_subcommand_mut(subcommand).map_or_else(crate::command, std::mem::take);
         command.error(ErrorKind::ArgumentConflict, self.to_string())
@@ -607,6 +631,7 @@ fn render_view(a: &RenderArgs) -> Result<(), UsageError> {
     if a.view != Some(View::TwoD) {
         return if a.node.is_some() { Err(UsageError::NodeNeedsTwoD) } else { Ok(()) };
     }
+
     let three_d = [
         ("--scene", a.scene.is_some()),
         ("--yaw", a.yaw.is_some()),
@@ -615,6 +640,7 @@ fn render_view(a: &RenderArgs) -> Result<(), UsageError> {
         ("--hq", a.hq),
         ("--displacement", a.displacement.is_some()),
     ];
+
     match three_d.iter().find(|(_, given)| *given) {
         Some(&(flag, _)) => Err(UsageError::ThreeDFlag { flag }),
         None => Ok(()),
@@ -627,6 +653,7 @@ fn environment_token(token: Option<&str>) -> Result<(), UsageError> {
     if token.is_some_and(|t| !t.trim().is_empty()) {
         return Ok(());
     }
+
     match std::env::var(TOKEN_ENV) {
         Ok(value) if !value.trim().is_empty() && validate_token(value.trim()).is_err() => Err(UsageError::EnvironmentToken),
         _ => Ok(()),
@@ -642,7 +669,7 @@ impl Command {
     /// The checks clap can't express: what would replace what, and flags the mode doesn't use.
     fn check(&self) -> Result<(), (&'static str, UsageError)> {
         match self {
-            // A material cooks at its own size, so `--full` would be ignored: it is refused before the package opens
+            // Reject `--full` before opening a material that can cook only at its own size
             Command::Cook(a) if a.full && (published(&a.input) || a.size.is_some() || !a.inputs.is_empty() || a.preset.is_some()) => {
                 Err(("cook", UsageError::FullNeedsGraph))
             }
@@ -655,12 +682,27 @@ impl Command {
                 }
                 _ => Ok(()),
             },
-            // The file the engine writes is compared with the input: `publish a.sbs a.sbs` writes `a.sbs.mcmat`
+
+            // Compare the actual output path after the engine adds the material extension
             Command::Publish(a) => {
                 would_replace("<OUT.MCMAT>", "<PROJECT>", &destination(&a.output, published_path), &a.input, false).map_err(|e| ("publish", e))
             }
             Command::Export(a) if a.displacement_scale.is_some() && a.profile != Some(Profile::Materialx) => {
                 Err(("export", UsageError::DisplacementNeedsMaterialx))
+            }
+            Command::Export(a) => {
+                let mut seen = std::collections::BTreeSet::new();
+                for entry in &a.color_space {
+                    if !a.output_id.is_empty() && !a.output_id.contains(&entry.id) {
+                        return Err(("export", UsageError::UnselectedOutput(entry.id.clone())));
+                    }
+
+                    if !seen.insert(&entry.id) {
+                        return Err(("export", UsageError::DuplicateOutputSpace(entry.id.clone())));
+                    }
+                }
+
+                Ok(())
             }
             Command::Render(a) => would_replace("<OUT.PNG>", "<INPUT>", &a.output, &a.input, false).and_then(|()| render_view(a)).map_err(|e| ("render", e)),
             Command::Mcp(a) if a.bridge.is_some() => match (&a.roots.read_root, &a.roots.write_root) {
@@ -668,7 +710,8 @@ impl Command {
                 (_, Some(_)) => Err(("mcp", UsageError::RootsWithBridge { flag: "--write-root" })),
                 _ => environment_token(a.token.as_deref()).map_err(|e| ("mcp", e)),
             },
-            // A headless server refuses to start without both folders, before anything is served
+
+            // Require both roots before starting a headless server
             Command::Mcp(a) if a.headless && (a.roots.read_root.is_none() || a.roots.write_root.is_none()) => Err(("mcp", UsageError::HeadlessRootsMissing)),
             _ => Ok(()),
         }

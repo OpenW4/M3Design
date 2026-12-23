@@ -24,6 +24,7 @@ use crate::i18n::tr;
 /// Shortcuts, Home, Plug-in manager, the unsaved-changes prompt, Expose parameter, then the browser's Save package
 /// dialog or the update dialogs
 pub(crate) fn show(app: &mut MaterialCraftApp, ui: &mut Ui) {
+    crate::view3d::property_colors::windows(app, ui);
     if app.ui.windows.new_graph {
         crate::new_graph_dialog::show(app, ui);
     }
@@ -230,7 +231,12 @@ pub fn after_open(app: &mut MaterialCraftApp) {
     let warning_count = app.session.load_warnings.len();
     if warning_count > 0 {
         app.ui.dock.focus(crate::docking::Panel::Console);
-        app.toast(format!("{} {warning_count} {}", tr("Opened with"), tr("warnings: see the Console")), false);
+        let message = if warning_count == 1 {
+            tr("Opened with one warning. See the Console.").to_owned()
+        } else {
+            crate::i18n::trf("Opened with {count} warnings. See the Console.", &[("count", &warning_count)])
+        };
+        app.toast(message, false);
     }
 }
 
@@ -305,6 +311,12 @@ fn save_all(app: &mut MaterialCraftApp) {
         message.push_str(&format!("\n{} {}", tr("Not saved:"), failures.join("; ")));
     }
 
+    for warning in reply["warnings"].as_array().into_iter().flatten() {
+        if let (Some(path), Some(warning)) = (warning["path"].as_str(), warning["message"].as_str()) {
+            message.push_str(&format!("\n{path}: {}", tr(warning)));
+        }
+    }
+
     app.session.log(format!("Save all: {saved_count} saved, {} need Save as, {} failed", without_file.len(), failures.len()));
     app.toast_only(message, !failures.is_empty());
 }
@@ -325,8 +337,9 @@ pub(crate) fn open_path_now(app: &mut MaterialCraftApp, path: &str) {
     if app.run("file.open", json!({"path": path})).is_some() {
         app.ui.add_recent(path);
         app.ui.frame_all = true;
-        app.toast(format!("{} {path}", tr("Opened")), false);
-        after_open(app);
+        if app.session.load_warnings.is_empty() {
+            app.toast_only(format!("{} {path}", tr("Opened")), false);
+        }
     }
 }
 

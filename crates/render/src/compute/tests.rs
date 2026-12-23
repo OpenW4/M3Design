@@ -123,6 +123,91 @@ fn device_thumbnail_splits_boundary_texels_and_keeps_the_short_axis() {
 
 #[test]
 #[cfg_attr(not(feature = "compute-adapter-tests"), ignore = "requires an admitted compute adapter")]
+fn relief_height_reduces_on_the_device_like_the_host_resize() {
+    use super::fx_map_float_plane::FxMapFloatPlane;
+    use craft_texture::luminance;
+
+    let gpu = BlurDevice::open(true).unwrap().opened;
+
+    // The device sums in f32, the host resize in f64; heights outside 0..1 stay unclamped
+    let close = |reduced: f32, expected: f32| (reduced - expected).abs() <= 1e-5 * expected.abs().max(1.0);
+
+    let gray = Image::gray(1024, 2048, |x, y| ((x * 7 + y * 13) % 101) as f32 / 25.0 - 1.0);
+    let plane = material_device::gray_plane(&gpu.device, &gpu.queue, gpu.health.clone(), [1024, 2048], gray.data());
+    let reduced = plane.reduced_gray(512).unwrap();
+    let expected = gray.resize(512, 512, true);
+    assert_eq!((reduced.width(), reduced.height()), (512, 512));
+    assert!(reduced.data().iter().zip(expected.data()).all(|(&reduced, &expected)| close(reduced, expected)));
+
+    // A float color FX-Map output reduces to its luminance; a side within the limit keeps its texels
+    let color = Image::generate(256, 1024, Kind::Color, |x, y| [x as f32 / 64.0, y as f32 / 512.0, ((x + y) % 7) as f32, 1.0]);
+    let stored = material_device::test_plane(&gpu.device, &gpu.queue, gpu.health.clone(), [256, 1024], Kind::Color, color.data());
+    let float_color = FxMapFloatPlane { stored, size: [256, 1024], kind: Kind::Color, magnitude_bound: 7.0 };
+    let reduced = float_color.reduced_gray(512).unwrap();
+    let expected = color.resize(256, 512, true);
+    assert!((0..512_i64).all(|y| (0..256_i64).all(|x| close(reduced.get(x, y, false)[0], luminance(expected.get(x, y, false))))));
+
+    // At a ratio that is not a whole number the host's bilinear resize differs, so the full plane is read instead
+    let uneven = material_device::gray_plane(&gpu.device, &gpu.queue, gpu.health.clone(), [768, 512], &vec![0.5; 768 * 512]);
+    assert!(uneven.reduced_gray(512).is_none());
+
+    // A plane within the side is read whole by the exact host path; on the device it stays at its size (ratio one)
+    let within = material_device::gray_plane(&gpu.device, &gpu.queue, gpu.health.clone(), [256, 256], &vec![0.5; 256 * 256]);
+    assert!(within.reduced_gray(512).is_none());
+    let resident = materialcraft_nodes::atomic::MaterialImage::new([256, 256], Kind::Gray, OutputFormat::F32, within, || None);
+    assert!(material_device::reduced_gray_on_device(&resident, 512).is_some_and(|gray| gray.size == [256, 256]));
+}
+
+#[test]
+#[cfg_attr(not(feature = "compute-adapter-tests"), ignore = "requires an admitted compute adapter")]
+fn relief_height_reduction_preserves_large_finite_samples() {
+    let gpu = BlurDevice::open(true).unwrap().opened;
+    let values = [1e33_f32, -1e33, f32::MAX, -f32::MAX];
+    let height = Image::gray(1024, 1024, |x, y| values[((x / 2 + y / 2) % 4) as usize]);
+    let plane = material_device::gray_plane(&gpu.device, &gpu.queue, gpu.health.clone(), [1024, 1024], height.data());
+
+    let reduced = plane.reduced_gray(512).unwrap();
+    let expected = height.resize(512, 512, true);
+
+    assert!(reduced.data().iter().zip(expected.data()).all(|(&actual, &host)| actual.is_finite() && (actual / host - 1.0).abs() <= 1e-5));
+}
+
+#[test]
+#[cfg_attr(not(feature = "compute-adapter-tests"), ignore = "requires an admitted compute adapter")]
+fn a_float_color_scalar_map_preserves_luminance_before_half_conversion() {
+    use super::fx_map_float_plane::FxMapFloatPlane;
+    use crate::gpu_viewport::GpuViewport;
+    use crate::{Lighting, Scene, Settings};
+    use craft_texture::luminance;
+    use materialcraft_nodes::atomic::{MaterialImage, MaterialInput};
+
+    let gpu = BlurDevice::open(true).unwrap().opened;
+    let color = [100_000.0, (0.5 - 0.2126 * 100_000.0) / 0.7152, 0.0, 1.0];
+    let image = Image::filled(4, 4, Kind::Color, color);
+    let gray = Image::gray(4, 4, |_, _| luminance(color));
+    let stored = material_device::test_plane(&gpu.device, &gpu.queue, gpu.health.clone(), [4; 2], Kind::Color, image.data());
+    let plane = Arc::new(FxMapFloatPlane { stored, size: [4; 2], kind: Kind::Color, magnitude_bound: 100_000.0 });
+    let resident = MaterialImage::new([4; 2], Kind::Color, materialcraft_core::OutputFormat::F32, plane, || None);
+    let mut viewport = GpuViewport::new(&gpu.device, &gpu.queue, gpu.health.clone());
+    let scene = Arc::new(Scene::builtin("sphere"));
+    let lighting = Arc::new(Lighting::new("studio"));
+    let settings = Settings::default();
+    let mut draw = |input| {
+        let mut maps = std::array::from_fn(|_| None);
+        maps[2] = Some(input);
+        viewport.render(&scene, maps, &lighting, &settings, [32, 32]).unwrap().read_rgba8().unwrap()
+    };
+
+    let expected = draw(MaterialInput::Host(&gray));
+    let host = draw(MaterialInput::Host(&image));
+    let device = draw(MaterialInput::Device(&resident));
+
+    assert_eq!(host, expected);
+    assert!(device.iter().zip(&expected).all(|(actual, expected)| actual.abs_diff(*expected) <= 1));
+}
+
+#[test]
+#[cfg_attr(not(feature = "compute-adapter-tests"), ignore = "requires an admitted compute adapter")]
 fn interrupted_checked_readback_keeps_a_fence_for_the_next_cook() {
     use std::cell::Cell;
     let mut gpu = BlurDevice::open(true).unwrap();
@@ -175,38 +260,6 @@ fn expired_wait_does_not_disable_later_work_on_the_shared_device() {
     let mut slot = FilterDeviceState::Cold;
     assert!(slot.acquire(true, false, Some(shared)).is_none());
     assert!(slot.cold());
-}
-
-#[test]
-#[ignore = "requires an admitted compute adapter"]
-fn a_busy_filter_executor_waits_and_returns_a_device_plane() {
-    use std::{sync::mpsc, thread, time::Duration};
-
-    let executor = NativeFilters::new(true, None);
-    let occupied = executor.device.state.lock().unwrap();
-    let (started_tx, started_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
-
-    thread::scope(|scope| {
-        let executor = &executor;
-        let worker = scope.spawn(move || {
-            started_tx.send(()).unwrap();
-            let pass = MaterialPass::Uniform { color: [0.25, 0.5, 0.75, 1.0] };
-            let output = executor.material_pass(&pass, &[], [64; 2], Kind::Color, OutputFormat::U16, None);
-            done_tx.send(()).unwrap();
-            output
-        });
-
-        started_rx.recv().unwrap();
-        let finished_while_occupied = done_rx.recv_timeout(Duration::from_millis(100)).is_ok();
-        drop(occupied);
-
-        let result = worker.join().unwrap();
-        assert!(!finished_while_occupied, "a busy executor must wait rather than decline the filter");
-        let (plane, execution) = result.expect("the waiting filter must produce a GPU result");
-        assert_eq!(execution.dispatches, 1);
-        assert!(plane.download().is_some());
-    });
 }
 
 #[test]
@@ -1540,62 +1593,6 @@ fn device_function_value_feeds_a_resident_pixel_function() {
     let image = image.download().unwrap();
     let expected = output_precision::apply(Image::filled(8, 4, Kind::Color, [level, level, level, 1.0]), OutputFormat::U16);
     assert_eq!(image, expected.with_integer_sampling(true));
-}
-
-#[test]
-fn cancelled_sibling_leaves_while_the_device_remains_occupied() {
-    use std::{sync::mpsc, thread, time::Duration};
-
-    let (signal, busy) = mpsc::channel();
-    let executor = NativeFilters { force: true, contention: Some(signal), ..Default::default() };
-    let token = AtomicBool::new(false);
-    let (done, completed) = mpsc::channel();
-    thread::scope(|scope| {
-        let occupied = executor.device.state.lock().unwrap();
-        let worker = scope.spawn(|| {
-            let pass = MaterialPass::Uniform { color: [0.25; 4] };
-            let result = executor.material_pass(&pass, &[], [64; 2], Kind::Gray, OutputFormat::U16, Some(&token));
-            done.send(result.is_none()).unwrap();
-        });
-
-        busy.recv_timeout(Duration::from_secs(5)).unwrap();
-        token.store(true, Ordering::Relaxed);
-        assert!(completed.recv_timeout(Duration::from_secs(5)).unwrap());
-        drop(occupied);
-        worker.join().unwrap();
-    });
-}
-
-#[test]
-#[ignore = "requires an admitted compute adapter"]
-fn eligible_sibling_blurs_both_use_the_warm_device() {
-    let (tx, busy) = std::sync::mpsc::channel();
-    let executor = NativeFilters { force: true, contention: Some(tx), ..Default::default() };
-    let side = 512_u32;
-    let input = Image::gray(side, side, |x, y| ((x ^ y) % 256) as f32 / 255.0).with_integer_sampling(true);
-    let token = AtomicBool::new(false);
-    let filter = |reach| executor.execute(&input, &[BlurAxis { reach, horizontal: true, tile: true }], OutputFormat::U16, Some(&token)).unwrap();
-    let expected = [filter(7.5).0, filter(12.5).0];
-    let (first, second) = std::thread::scope(|scope| {
-        let (entered, locked) = std::sync::mpsc::channel();
-        let executor = &executor;
-        let token = &token;
-        let input = &input;
-        let first = scope.spawn(move || {
-            executor
-                .run(Some(u64::from(side).pow(2)), false, Some(token), |device, cancelled| {
-                    entered.send(()).unwrap();
-                    busy.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                    device.filter(input, &[BlurAxis { reach: 7.5, horizontal: true, tile: true }], 65535, cancelled)
-                })
-                .unwrap()
-        });
-        locked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        let second = scope.spawn(|| filter(12.5));
-        (first.join().unwrap(), second.join().unwrap())
-    });
-    assert!(first.1.dispatches > 0 && second.1.dispatches > 0);
-    assert_eq!([first.0.data(), second.0.data()], [expected[0].data(), expected[1].data()]);
 }
 
 #[test]

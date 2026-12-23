@@ -112,6 +112,8 @@ pub struct Session {
     pub(crate) blur_factory: Option<crate::cook_resources::BlurFactory>,
     /// A mesh loaded for the 3D view (`scene: "custom"`): its file name and geometry.
     pub custom_mesh: Option<(String, Arc<materialcraft_geom::Mesh>)>,
+    /// Source identity for saved part assignments, valid only for this imported mesh
+    custom_mesh_source: Option<(std::sync::Weak<materialcraft_geom::Mesh>, String)>,
     /// Changes on each successful mesh load, including loads under the same name
     pub custom_mesh_generation: u64,
     pub(crate) display_snapshot: Option<DisplaySnapshot>,
@@ -233,6 +235,7 @@ impl Session {
             cook_resources: crate::CookResources::default(),
             cache: Arc::new(Mutex::new(Cache::default())),
             custom_mesh: None,
+            custom_mesh_source: None,
             custom_mesh_generation: 0,
             display_snapshot: None,
             display_output: None,
@@ -387,6 +390,12 @@ impl Session {
         }
     }
 
+    fn restore_history(&mut self, mut snapshot: Snapshot) {
+        // Undo and redo may cross a save, so preserve the current file header
+        snapshot.pkg.format_version = self.pkg.format_version.take();
+        self.restore(snapshot);
+    }
+
     fn restore(&mut self, s: Snapshot) {
         self.pkg = s.pkg;
         self.graph = s.graph.min(self.pkg.graphs.len().saturating_sub(1));
@@ -435,13 +444,15 @@ impl Session {
             return None;
         }
 
-        let s = self.history.undo(self.snapshot(""), self.history_prefs.undo_limit as usize)?;
-        let label = s.label.clone();
-        self.reset_changed_sampling(&s.pkg);
-        self.restore(s);
+        let snapshot = self.history.undo(self.snapshot(""), self.history_prefs.undo_limit as usize)?;
+        let label = snapshot.label.clone();
+
+        self.reset_changed_sampling(&snapshot.pkg);
+        self.restore_history(snapshot);
         self.finish_edit();
         self.dirty = true;
         self.refresh_links();
+
         Some(label)
     }
 
@@ -452,10 +463,11 @@ impl Session {
         if self.group.is_some() {
             return false;
         }
+
         let mut cancelled = false;
         if let Some(snapshot) = self.history.cancel() {
             self.reset_changed_sampling(&snapshot.pkg);
-            self.restore(snapshot);
+            self.restore_history(snapshot);
             self.dirty = true;
             cancelled = true;
         }
@@ -474,13 +486,15 @@ impl Session {
             return None;
         }
 
-        let s = self.history.redo(self.snapshot(""), self.history_prefs.undo_limit as usize)?;
-        let label = s.label.clone();
-        self.reset_changed_sampling(&s.pkg);
-        self.restore(s);
+        let snapshot = self.history.redo(self.snapshot(""), self.history_prefs.undo_limit as usize)?;
+        let label = snapshot.label.clone();
+
+        self.reset_changed_sampling(&snapshot.pkg);
+        self.restore_history(snapshot);
         self.finish_edit();
         self.dirty = true;
         self.refresh_links();
+
         Some(label)
     }
 
@@ -702,10 +716,22 @@ impl Session {
         }
     }
 
+    pub(crate) fn custom_mesh_sha256(&self) -> Option<&str> {
+        let (_, mesh) = self.custom_mesh.as_ref()?;
+        let (source, digest) = self.custom_mesh_source.as_ref()?;
+
+        std::ptr::eq(source.as_ptr(), Arc::as_ptr(mesh)).then_some(digest)
+    }
+
     /// Show a mesh file in the 3D view (OBJ, glTF, GLB).
     pub fn load_mesh_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
-        let mesh = materialcraft_formats::mesh::load_mesh(name, bytes)?;
-        self.custom_mesh = Some((name.to_string(), Arc::new(mesh)));
+        use sha2::{Digest, Sha256};
+
+        let mesh = Arc::new(materialcraft_formats::mesh::load_mesh(name, bytes)?);
+        let digest = format!("{:x}", Sha256::digest(bytes));
+
+        self.custom_mesh_source = Some((Arc::downgrade(&mesh), digest));
+        self.custom_mesh = Some((name.to_string(), mesh));
         self.custom_mesh_generation = self.custom_mesh_generation.wrapping_add(1);
         self.view3d.scene = "custom".into();
 

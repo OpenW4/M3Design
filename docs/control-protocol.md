@@ -209,7 +209,9 @@ Methods that drive the app into a state a capture shows, or report what is on sc
 | `ui.drag.hold {graph, document?, pos}` / `ui.drag.release {drop?}` | hold a graph drag payload with the pointer at `pos`; release it there (`drop`, default true) or cancel it |
 
 `ui.set` keys: `preferencesPage`, `cookHold` (holds cooking and thumbnails), `view3d
-{sceneBrowser, tool, displayToolsHidden, selected, inspected}`. `ui.inspect` adds `wires`,
+{sceneBrowser, tool, navigationTool, selectionTool, displayToolsHidden, selected, inspected}`.
+`navigationTool` chooses the camera or light for dragging. `selectionTool` enables mesh picking
+on click. The legacy `tool` field also accepts `select`. `ui.inspect` adds `wires`,
 `nodeSearch`, `view3d`, `view2dImage`, `view3dPicture`, `cookProgress` (parent dimensions, completed and total nodes during a native editor cook), `preferencesPage`, `cookHold`,
 `librarySelected`, `explorerRows`, `drag` and `hookErrors` (requests no panel served, drained by
 the read).
@@ -218,15 +220,15 @@ the read).
 
 | Command | Params |
 |---|---|
-| `graph.function.variables` | `{id, target?: FunctionGraphTarget}` returns ordered suggestions matching a Get node's type and caller scope; typed custom names remain supported |
+| `graph.function.variables` | `{id, target?: FunctionGraphTarget}` lists names for Get, Set and Is Defined. Get filters by result type and scope. Set offers local names matching its connected value. |
 | `session.environment` | `{timeSeconds?, uvTile?: [int, int], normalFormat?: int}` updates host evaluation values without modifying the package; `{}` reads them; defaults are zero and the normal-format code is passed through |
 | `graph.context` | `{physicalSize?: [x, y, z], pixelRatio?: 0\|1, tiling?: [horizontal, vertical]}` edits material-graph metadata with undo; `{}` reads it; reusable functions receive their caller's context |
 | `file.new` | `{template?, name?, folder?, kind?, size?, height?, document?, newPackage?}`. Use `graph.templates` for the supported material templates. `size` is the width in pixels and `height` defaults to it (powers of two, 1 to 8192). `document` selects an open package. `newPackage: true` creates a new untitled package and cannot be combined with `document` or a nonempty `folder` |
 | `graph.node.edit` | `{}` resolves the selected FX-Map, processor or graph instance to `{kind, node, parameter?, graph?, document?, path?}`; use `ui.menu.invoke` to open its reference in the graph panel |
 | `graph.node.info` | `{id}` returns `{text}` describing a main-graph node without changing the document or node clipboard |
-| `graph.instance.add` | `{document, graph, function?: FunctionGraphTarget, at?, snapToGrid?}` adds a linked graph instance from an open package; requires a source output and rejects dependency cycles |
+| `graph.instance.add` | `{document or package, graph, function?: FunctionGraphTarget, at?, snapToGrid?, connectFrom? or connectTo?: {node, port, instancePort}}` adds a linked graph instance from an open or library package; requires a source output and rejects dependency cycles. Material graph connections use the existing node and port plus the selected instance port, and are part of the same undo step as insertion |
 | `package.activate` | `{document}` activates an open package while retaining each package's selection, views and undo history |
-| `package.close` / `package.closeAll` | `{document?, discard?}` / `{discard?}` closes one/all packages; modified packages require explicit discard |
+| `package.close` / `package.closeAll` | `{document?, discard?}` / `{discard?}` closes one/all packages; modified packages require explicit discard. In confined automation, omit `discard: true` for `package.close` and save modified packages before closing them individually. |
 | `folder.create` / `folder.rename` / `folder.remove` | `{parent?, name?}` / `{folder, name}` / `{folder}` edits SBS folders, including empty folders; removal includes descendants and supports undo |
 | `explorer.copy` / `explorer.paste` | `{graph? index, folder?}` / `{folder?}` copies a graph, folder subtree, or package contents and pastes into a folder or the package root; internal references follow the copies |
 | `explorer.move` | `{graph? index, folder?, parent?}` moves a graph or folder within the active package and updates local graph references |
@@ -238,9 +240,13 @@ the read).
 | `graph.wire.insertDot` | `{to, toPort, at?}`: split the wire feeding `to.toPort` with a reroute Dot node at `at` (graph point, default midway), selected |
 | `graph.wire.swap` / `graph.wire.delete` | `{wires: [{to, toPort}, ...]}`: exchange the sources of exactly two wires / delete any listed wires, one undo step each |
 | `graph.node.param` | `{id?, param, value}`: numbers, `[x, y]`, `"#rrggbb"`, enum index, curve `[[x, y], …]`, gradient `[[pos, color], …]`, or a typed value `{"t": "function", "v": {...}}` |
+| `graph.node.input_setting` | `{id?, setting, value}` edits a value input's editor, choices, limits, step, clamp or visibility. A list keeps its selected stored value if present, otherwise it selects the first remaining entry. |
+| `graph.node.fx_map.auto_level` | `{id?}` updates the global opacity of an FX-Map from its cooked luminance, in one undo step. |
+| `graph.node.port_settings` / `graph.node.output_settings` | `{id?, usages?, visibleIf?, metadata?, document?, graph?}` edits a graph port. Each usage has a `name` and optional `components` and `colorSpace`. Metadata entries have a `type` (`string` or `url`), `key` and `value`. A resource URL uses its path within the package and optionally the external `package` file. Passing an empty list clears that list. The output-specific command accepts only outputs. |
+| `graph.node.portal` | `{id?, name?, source?, document?, graph?}` names a Dot or links its input to a named Dot in the same graph. A null source clears the portal connection. Function graphs accept the equivalent `portalName` and `portalInput` edits through `graph.function.edit`. |
 | `graph.node.base` | `{id?, param, value?, inheritance?}` edits one base parameter; legacy `{sizeMode?, size?, format?, seed?, tiling?}` fields remain supported |
 | `graph.exposed.prepare` | `{bind: {node, param}, default?}` returns editable input settings without changing the graph; only Specific Parameters can be exposed |
-| `graph.exposed.add` / `graph.exposed.set` | `{id?, label?, group?, description?, default?, min?, max?, editor?, clamp?, step?, bind?: {node, param}}` (with `bind`, `id` may be omitted: `opacity`, `opacity_1`…) / `{id, value}`; `editor` is `slider`, `input`, `color`, `dropdown`, `toggle` or `text`, subject to the parameter type |
+| `graph.exposed.add` / `graph.exposed.set` | `{id?, label?, group?, description?, userData?, default?, min?, max?, editor?, clamp?, step?, bind?: {node, param}}` (with `bind`, `id` may be omitted: `opacity`, `opacity_1`…) / `{id, value, document?, graph?}`. Authored numeric clamps apply to overrides. The `editor` is `slider`, `input`, `color`, `dropdown`, `toggle` or `text`, subject to the parameter type |
 | `graph.node.function` | `{id?, param, base?, mode?: empty\|constant, value?, function?, remove?}` attaches an owned parameter function; constant creation captures its current value, or uses the supplied `value`; empty creation has no output |
 | `graph.node.bind` | `{id?, param, base?, input}` attaches a typed input function; `input: null` clears the driver |
 | `graph.node.function.edit` | `{id?, param, base?}` resolves the function target and opens it when dispatched by the UI |
@@ -248,25 +254,25 @@ the read).
 | `graph.node.reset` | `{id?, param?, base?}` removes the driver and restores defaults; omit `param` to reset the selected parameter section |
 | `graph.preset.save` / `.apply` / `.delete` | `{name}`: store, restore or remove the current input values |
 | `graph.createFromSelection` | `{name?, ids?}`: move nodes into a sub-graph and replace them with an instance |
-| `view.2d` | `{node?, port?}` picks what the 2D view shows. Display: `channel` (`rgba`\|`r`\|`g`\|`b`\|`a`), `tiled` (repeat the image across the view), `checkerboard` (behind transparent pixels, else black), `premultiplied` (colors already multiplied by alpha), `srgb` (values are sRGB encoded, the default; false shows them as linear light), `physicalSize` (proportions of the graph's physical size), `maintainZoom` (keep the zoom when the image size changes, the default; false keeps the image's size on screen), `uv` (overlay the UV layout of the 3D view's mesh), `background` (an image file drawn behind transparent pixels, or null). Information panel: `information`, `sampler` (`[x, y]` in 0..1 from the top-left corner, or null). Histogram panel: `histogram`, `histogramChannel` (`luminance`\|`red`\|`green`\|`blue`\|`rgb`\|`alpha`), `histogramBits` (8\|16\|32; 0 follows the image), `histogramSqrt`, `histogramSelection` (`[low, high]` in 0..1, or null). A rejected parameter changes nothing; the result and `session.inspect` (`view2d`) hold every setting. Pan and zoom are UI state: `ui.set {imageCamera: {zoom, center, fit}}` (`zoom` in points per image pixel, `center` the image point at the middle of the view); a field left out keeps its value. `offset` is a legacy field: a state that sets it is read with the default centre and refits once, and it is no longer written |
+| `view.2d` | `{node?, port?}` picks what the 2D view shows. Display: `channel` (`rgba`\|`r`\|`g`\|`b`\|`a`), `tiled` (repeat the image across the view), `checkerboard` (behind transparent pixels, else black), `premultiplied` (colors already multiplied by alpha), `srgb` (values are sRGB encoded, the default; false shows them as linear light), `physicalSize` (proportions of the graph's physical size), `maintainZoom` (keep the zoom when the image size changes, the default; false keeps the image's size on screen), `uv` (overlay the UV layout of the 3D view's mesh), `background` (an image file stretched over the image, or null to clear it). The window reloads an explicitly supplied path and rejects an unreadable replacement before applying any settings. The headless engine stores the path without decoding it. `backgroundMix` sets the share of the background from 0 (the source alone) to 1 (the background alone), default 0.5. Information panel: `information`, `sampler` (`[x, y]` in 0..1 from the top-left corner, or null). Histogram panel: `histogram`, `histogramChannel` (`luminance`\|`red`\|`green`\|`blue`\|`rgb`\|`alpha`), `histogramBits` (8\|16\|32; 0 follows the image), `histogramSqrt`, `histogramSelection` (`[low, high]` in 0..1, or null). A rejected parameter changes nothing; the result and `session.inspect` (`view2d`) hold every setting. Pan and zoom are UI state: `ui.set {imageCamera: {zoom, center, fit}}` (`zoom` in points per image pixel, `center` the image point at the middle of the view); a field left out keeps its value. `offset` is a legacy field: a state that sets it is read with the default centre and refits once, and it is no longer written |
 | `view.3d` | Every setting of the 3D view, each optional; the reply is the whole view. See [3D view settings](#3d-view-settings) |
 | `view.3d.viewpoint` | `{name}`: `default`, `front`, `right`, `back`, `left`, `top` or `bottom` turns the camera to look from there, at the same distance |
 | `view.3d.frame` | `{}` centers the mesh and moves the camera to where all of it is in view |
 | `view.3d.resetCamera` | `{properties?}` puts the camera back where a new view has it; with `properties` also the lens, projection, background, resolution and clip planes |
 | `view.3d.resetLights`, `view.3d.resetEnvironment` | `{}` the lights, or the environment, of a new view |
 | `view.3d.resetMaterial` | `{common?, materialIndex?}` puts the material model back to its defaults; with `common` only the parameters several shaders share, and the shader stays. The assigned images stay. With `materialIndex` (1 onward) an added material resets its shader and values only |
-| `view.3d.material.add` | `{name?}` adds a material (default name `Material`) to the scene, on no mesh part yet, and returns its `materialIndex`. A scene holds at most 7 added materials |
+| `view.3d.material.add` | `{name?}` adds a material (default name `Material`) to the scene, on no mesh part yet, and returns its `materialIndex`. A scene holds at most 7 added materials. Add, rename and assignment reject edits exceeding the 1 MiB encoded state limit. |
 | `view.3d.material.remove` | `{materialIndex}` removes an added material; its mesh parts show the default material again |
 | `view.3d.saveDefault` | `{}` makes the current view the one `view.3d.reset` and a new package start from. The app keeps it in its preferences |
-| `view.3d.saveState`, `view.3d.loadState` | `{path}` writes the view's settings to a `.mcview` file (JSON); `{path, mesh?}` applies one, switching to its mesh only with `mesh`. Numbers out of range are clamped; a file that is not a state changes nothing |
+| `view.3d.saveState`, `view.3d.loadState` | `{path}` writes version 2 JSON to a `.mcview` file. `{path, mesh?}` applies settings from version 1 or 2 and switches scenes only with `mesh`. Part assignments require the saved scene. For a custom mesh, load the original source bytes first. The saved SHA-256 must match, so legacy custom assignments without that identity are refused. Numbers are clamped to range. Invalid files leave the view unchanged. |
 | `view.3d.reset` | `{}` back to the saved default view, or the built-in one |
 | `view.3d.loadMesh` | `{path}` shows an OBJ, glTF or GLB mesh (scene `custom`) |
 | `view.3d.useResource` | `{resource}` shows a 3D resource of the package (OBJ, glTF, GLB) like `view.3d.loadMesh`; double-clicking it in the Explorer does the same |
-| `view.3d.exportLayers` | `{path}` writes the mesh the 3D view shows, displacement included, as OBJ with one group per part using its material, and the `.mtl` library of those materials beside it. Both files are staged before publication. If the final OBJ rename fails, the error identifies the library already written. The app supplies the displayed mesh; the menu entry is Scene > Export scene with layers... |
+| `view.3d.exportLayers` | `{path, replaceMaterials?}` writes the displayed mesh including displacement to OBJ. Each part uses its displayed material name or its original group name when unassigned. The MTL uses matte definitions without baking shaders or graph textures. The command returns the library path in `materials` and the source part count in `parts`. Overlapping ranges use the first matching part at each triangle start. Gaps use the default material. The picker selects a numbered companion if needed. A command requires `replaceMaterials: true` to replace the same-stem library. Both files are staged. If OBJ publication fails, the command rolls back the library and reports any rollback error. The two renames cannot be atomic across a process interruption. |
 | `view.3d.createResource` | `{name?}` stores the mesh the 3D view shows, displacement included, as an OBJ resource in `Resources` (one undo step). The app supplies the displayed mesh; the menu entry is Scene > Create 3D Resource From Current Scene... |
 | `library.list` | `{filter?, category?}`: every node with ports and parameters |
-| `library.tree` | `{filter?, category? (Top or Top/Sub), canvas? (material\|function\|pattern)}`: the Library panel's category tree and its entries. The category "FxMap nodes" is now "FX-Map nodes"; the old spelling is still accepted. Each entry has `id`, `label`, `category`, `type` (`node`, `comment`, `frame`, `pin`, `instance`, `operation`, `functionInstance`, `pattern`, `bitmap`), the `canvas` that takes it (`any` for shared graph items), `missing` when MaterialCraft lacks the library package it needs, and `warning` when it can be added but is incomplete |
-| `library.add` | `{entry, at?, snapToGrid?, function?: FunctionGraphTarget, pattern?: owner node id}`: add a `library.tree` entry to the open graph (function entries to a Function canvas; FX-Map nodes use `graph.pattern.edit`). Entries with `missing` refuse with the reason |
+| `library.tree` | `{filter?, category? (Top or Top/Sub), canvas? (material\|function\|pattern\|view3d)}`: the Library panel's category tree and its entries. The category "FxMap nodes" is now "FX-Map nodes"; the old spelling is still accepted. Each entry has `id`, `label`, `category`, `type` (`node`, `comment`, `frame`, `pin`, `instance`, `operation`, `functionInstance`, `pattern`, `bitmap`, `environment`), the `canvas` that takes it (`any` for shared graph items), `missing` when MaterialCraft lacks the library package it needs, and `warning` when it can be added but is incomplete |
+| `library.add` | `{entry, at?, snapToGrid?, function?: FunctionGraphTarget, pattern?: owner node id}`: assign an environment to the 3D view or add a `library.tree` entry to the open graph (function entries to a Function canvas; FX-Map nodes use `graph.pattern.edit`). Entries with `missing` refuse with the reason |
 | `library.reload` | `{}`: read the SBS library folder again |
 | `graph.cook` | `{full?, graph?: index}` cooks now and returns per-node timings, execution backend and errors. Another material graph of the package cooks at full size into the cache. |
 
@@ -357,7 +363,8 @@ to inspect the child nodes individually. A node's existing `error` field reports
 
 In the desktop window, `ui.inspect` reports the displayed 3D frame's `render3dBackend`
 (`gpu`, `cpu`, or `none`), its render time in `render3dMs`, `render3dFrames`,
-`render3dGpuFrames` and whether a frame or relief mesh is still in flight (`render3dBusy`).
+`render3dGpuFrames` and whether a frame, a relief mesh, or a new scene or
+environment lighting is still in flight (`render3dBusy`).
 These fields describe the live view without downloading its pixels.
 
 ## Node library
@@ -385,22 +392,37 @@ outside those folders. `file.saveAll` lists modified bundled packages in `withou
 Explorer graph drags use that document id and graph name with `graph.instance.add`.
 
 A single click on an Explorer graph inspects its properties without changing the open canvas.
-Regular graphs currently show Identifier and Label in Attributes; function graphs show the full
-attribute form.
+Attributes show the identifier, the descriptive texts and an **Include in Library scans** checkbox
+for every graph. Material graphs also show their Type. Clearing the checkbox sets `hideInLibrary`
+to true. This hides the graph from automatic Library scans. An explicit placement in a Library
+layout takes precedence and keeps the graph listed in the category chosen by the layout.
 `graph.properties`, `graph.attributes`, and `graph.rename` accept optional `document` and `graph`
 targets, including graphs in inactive packages. Attribute edits use `label`, `description`,
-`category`, `author`, `authorUrl`, `tags`, `group`, and `userData`; the identifier uses
+`category`, `author`, `authorUrl`, `tags`, `group`, `userData`, `hideInLibrary` (true or false), and `type`; the identifier uses
 `graph.rename` with `name`. Labels are display text, while identifiers remain the SBS reference
 names. Graph metadata is saved in native SBS attributes for both material and function graphs.
+`type` is one of the ids in `GRAPH_TYPES` (`""` none, `material`, `decal_material`,
+`atlas_material`, `light`, `light_texture`, `filter`, `mesh_based_generator`, `texture_generator`). It labels
+the graph and changes no inputs, outputs or nodes; SBS stores it as `<graphtype>`, and a graph without a type
+writes no line. Other ids read from a file are kept and shown as they are. A function graph has no graph type: `type` on one is refused.
 Edits belong to the target package's undo history. Size, format, and seed commands accept the same
 optional targets.
 
 Main graphs with outputs can be instanced in other main graphs. Cross-file sources must be saved
 first; the target stores a file reference and connector metadata, not a copy of the source nodes.
 Unsaved source edits update open instances and mark dependent packages modified, including
-transitive dependencies. Each package keeps its own undo history. Native reopening resolves saved
-file references even when the sources are not open in Explorer. Missing source files retain their
-cached connectors and wires and report a cook error.
+transitive dependencies. Each package keeps its own undo history.
+
+Reopening checks the saved link first. If the source is missing, MaterialCraft tries its
+filename beside the referring file, including a conversion between
+`.sbs` and `.mcraft`. A missing bundled file can match a unique filename inside its archive.
+A graph moved to another folder can reconnect by its unique identifier. A successful save
+records the recovered paths.
+
+A missing reference leaves the project open. Check `warnings` in the `file.open` result
+or `package.warnings` in `session.inspect`. Unresolved graph instances stay disconnected
+from their source, retain cached connectors and wires, and report a cook error. A save
+that would need to bundle missing content still reports the missing dependency.
 
 Function Graphs with designated outputs can be instanced in Function canvases, including Pixel
 Processor, Value Processor and parameter functions. Pass `function` for embedded canvases; the
@@ -428,18 +450,27 @@ and changes nothing. One mesh unit is 50 scene units; a built-in mesh is 100 acr
 | Group | Parameters |
 |---|---|
 | Scene | `scene` (`cube`, `cylinder`, `hollow_box`, `inner_box`, `plane`, `plane_hi_res`, `sphere`, `cloth`, `material_ball`, `rounded_cube`, `rounded_cylinder`, `sphere_2_tiles`, `torus`, or `custom` after `view.3d.loadMesh`) |
-| Camera | `yaw`, `pitch` (degrees), `distance` (mesh radii), `target` (`[x, y, z]` in mesh radii from the center, within the pan limit preference), `focalLength` (mm on a 36 × 24 frame, 0.01 to 100), `projection` (`perspective`, `orthographic`), `background` (`color`: the default, a uniform near black; `studio`: a gray backdrop that darkens toward the corners; `environment`), `backgroundColor` (linear `[r, g, b]`, for `color`), `autoClip`, `nearClip`, `farClip` (scene units) |
-| Render resolution | `overrideResolution`, `viewportResolution` (start from the view's size), `renderResolution` (`[width, height]`, 16 to 4096), `renderScale` (25, 50, 100 or 200 percent). A resolution of its own is shown fitted in the view, with bars around it |
-| Environment | `environment` (`studio`, `sunset`, `overcast`, `night`), `envEnabled` (it lights the scene), `envRotation` (degrees), `exposure` (stops, -10 to 10) |
-| Lights | `ambient` (`{enabled?, color?}`), `light1`, `light2` (`{enabled?, color?, intensity?, yaw?, pitch?, distance?}`: a point light that orbits the scene's center), `shadows` (the point lights cast them; on by default), `shadowSamples` (rays toward each light per shaded point, 1..16, default 4: more give softer edges), `shadowOpacity` (how much light a shadow takes away, 0..1, default 0.75) |
-| Display | `wireframe`, `backfaceCulling`, `axis` (the world axes with a scale), `grid`, `boundingBox`, `lightHelpers`, `vertexTangentSpace`, `sceneStats`, `resolution`, `fps`, `renderTime`, `showSamples` |
+| Camera | `yaw`, `pitch` (degrees), `distance` (mesh radii), `target` (`[x, y, z]` in mesh radii from the center, within the pan limit preference), `focalLength` (mm on a 36 × 24 frame, 0.01 to 100), `projection` (`perspective`, `orthographic`), `background` (`studio`: the default, a gray backdrop that darkens toward the corners; `color`: one uniform color; `environment`), `backgroundColor` (linear `[r, g, b]`, for `color`), `backgroundAlpha` (0 to 1, default 1), `autoClip`, `nearClip`, `farClip` (scene units) |
+| Render resolution | `rendererResolution` accepts individual edits to `viewport`, `size` (width and height, 8 to 4096), and `scale` (25, 50, 66, 100 or 200 percent). New scenes start at 1920 by 1080 and 100 percent. The camera has independent `viewportResolution`, `renderResolution` and `renderScale` settings that take precedence while `overrideResolution` is on. A resolution of its own is shown fitted in the view, with bars around it |
+| Environment | `environment` accepts the EXR filename from `library.tree` with `{"canvas":"view3d"}`. The saved IDs `studio`, `sunset`, `overcast` and `night` also work. `envEnabled` controls image-based lighting, `envRotation` rotates the panorama in degrees (0 to 360 inclusive) and `exposure` adjusts exposure in stops (-10 to 10). In the desktop app, drag an EXR from Library → 3D view → HDRI environments onto the viewport. |
+| Lights | `ambient` (`{enabled?, color?, alpha?}`), `light1`, `light2` (`{enabled?, color?, alpha?, intensity?, yaw?, pitch?, distance?}`: a point light that orbits the scene's center), `shadows` (the point lights cast them; on by default), `shadowSamples` (rays toward each light per shaded point, 1..16, default 4: more give softer edges), `shadowOpacity` (how much light a shadow takes away, 0..1, default 0.75) |
+| Display | `wireframe`, `backfaceCulling` (on by default), `axis` (the world axes with a scale), `grid`, `boundingBox`, `lightHelpers`, `vertexTangentSpace`, `sceneStats`, `resolution`, `fps`, `renderTime` and `showSamples` (both off by default) |
 | Material model | `shader` (`openPbr`, `blinn`, `lambert`, `meshInfo`, `metallicRoughness`, `metallicRoughnessCoated`, `metallicRoughnessSss`, `specularGlossiness`, `unlit`), `technique` (`tessellation`, `parallax`: how the height output shows), `meshInfo` (`normal`, `tangent`, `binormal`, `uv`, `uvTile`, `vertexColor`, `position`) |
 | Material values | `material` (`{parameter: number, [r, g, b] or bool}`; `null` puts a parameter back to its default), `channels` (`{parameter: bool}` switches a parameter, and the image a graph output gives it, on or off) |
 | UVs | `tiling`, `uvScale` (`[u, v]`), `physicalSize` (size the material by the physical size of its graph: a graph a meter wide covers a built-in mesh once) |
-| Height | `displacement` (raise the mesh), `heightScale` (mesh radii, 0 to 0.5), `heightLevel` (the height that stays on the surface; 0 = the relief rises out of it), `tessellation` (1 to 8), `normalYFlip` (DirectX normal maps; default false, OpenGL) |
+| Height | `displacement` (raise the mesh), `heightScaleFactor` (0 to 10, default 1, where 1 is 0.04 mesh radii), `heightScale` (stored depth in mesh radii, 0 to 0.5), `heightLevel` (0 to 1, default 0.5, the height that stays on the surface), `tessellation` (1, 2, 4 or 8, default 1, other numbers snap to the nearest factor by ratio), `normalYFlip` (DirectX normal maps; default false, OpenGL) |
 | Materials | `materialIndex` (1 onward: an added material; absent: the default) makes `shader`, `material` and `channels` in the same call edit that material. With it, `materialName` renames it and `parts` (list of the mesh's material group names: OBJ `usemtl`, glTF materials, the built-in meshes' parts) gives it those parts, taking them from any other added material. Only the first 64 mesh material groups can be assigned. Assigning a later group fails without changing the view. The default material paints every part no added material has. Another `scene` removes the added materials |
 | Path tracer | `pathTracer` (the GPU path tracer: while the camera rests the frame keeps adding rays, with one diffuse bounce between surfaces, until it has `pathSamples` per pixel, 1 to 4096, default 256; a moving camera shows the ray tracer, and a view without a GPU shows the CPU ray tracer), `groundReflections`, `reflectionsOpacity` (0 to 1, default 1), `reflectionsRoughness` (0 to 1, default 0): the ground plane mirrors the scene in the path tracer |
 | Renderer | `samples` (rays per pixel of a resting frame, 1 to 16), `diagnosticMode` (shown in place of the lit material: `none`, `emission`, `vertexColors`, `uvs`, `geometricNormals`, `interpolatedNormals`, `shadingNormals`, `shadingTangents`, `shadingBitangents`, `primitives`; normals and tangents as 0.5 + 0.5 × direction, a color per triangle for `primitives`), `ambientOcclusion` (rays, 0 to 32), `ambientOcclusionOpacity` (how strongly occlusion darkens, 0 to 1), `sss` (the scattering and scattering color outputs drive the subsurface scattering), `groundPlane`, `groundHeight` (scene units above the mesh's lowest point), `groundShadowIntensity` (0 to 1), `transparency` (see through where the alpha is below one), `alphaView` (show the alpha channel), `viewChannels` (`rgb`, `r`, `g`, `b`), `colorSpace` (`aces`, `srgb`) |
+
+Each tessellation factor sets a budget of 125,000 triangles times the factor. The highest
+setting and high quality renders allow up to 1,000,000 triangles. Older scenes set to 16
+load at 8. The browser keeps its lower budget of 120,000 triangles. A source mesh already
+above the budget keeps all its faces. OBJ export writes the full displayed mesh.
+
+The camera and light color editors save alpha with the swatch. It has no effect on illumination
+or the rendered image, including PNG exports. The sRGB switch changes how RGB numbers are
+displayed and entered. Hex colors and screen samples always use sRGB.
 
 The material parameters follow the public OpenPBR Surface model: `baseWeight`, `baseColor`,
 `baseMetalness`, `baseDiffuseRoughness`, `specularWeight`, `specularColor`, `specularRoughness`,
@@ -456,9 +487,9 @@ In the app the view's menus (Scene, Materials, Lights, Camera, Environment, Disp
 its tool strip run these commands, and Edit properties shows the material, the lights, the camera,
 the environment or the renderer in the Properties panel. Drag in the view to orbit. Middle drag or
 Ctrl+right drag (Command+right drag on Mac) pans. The wheel and Alt+right drag zoom.
-Physical Control+Shift+right drag turns the environment. Hold Shift to move the first point
-light with the left or right button, or Shift+click a mesh to select it. V switches to the Selection
-tool. F frames the mesh,
+Physical Control+Shift+right drag turns the environment. Hold Shift to move the point light selected in the scene browser
+(Point Light 1 by default) with the left or right button, or Shift+click a mesh to select it. V toggles mesh selection
+on click. The active camera or light still handles drags. F frames the mesh,
 R resets position, and Shift+R resets the selected camera or light. Alt+S saves the render
 and Alt+C copies it. See the [platform shortcut guide](keyboard-shortcuts.md).
 
@@ -660,6 +691,22 @@ TextureCraft requests `--profile maps` at its texture set's resolution and suppl
 
 The CLI's `--graph-path` selects a literal SBS path, including a numeric name, while `--graph` retains numeric-index shorthand.
 
+To check a single map, look up its output identifier with `materialcraft-cli info Oak.mcmat`. For example, if the identifier is `basecolor`, export its linear values with the longer side set to 512 pixels:
+
+```sh
+materialcraft-cli export Oak.mcmat build/check --output-id basecolor --color-space basecolor=linear --size 512
+```
+
+Repeat `--output-id` to cook the selected maps and their dependencies. Without it, export includes all connected outputs. Use `--color-space ID=SPACE` once per output to override the encoding without changing the selection. Choose `srgb` to apply the sRGB curve, `linear` for linear color or `raw` for data. Other outputs keep their usage defaults. Named profiles still require linear values for EXR and the MaterialX profile requires linear data for scalar and normal inputs.
+
+Every selected output must be connected and produce an image. Plain export and `--profile maps` also evaluate connected outputs that share a selected filename stem after sanitization. Only outputs that produce an image reserve a filename. The check ignores case and includes the extension, so `maps` can write a PNG and an EXR with the same stem. Only selected files are written.
+
+Use a fresh directory when changing graphs, patterns, inputs, parameters, size or encoding settings. The CLI checks names within the current export and can replace files from earlier runs. For example, changing an input can switch a map from EXR to PNG and overwrite a different map that previously used that PNG name.
+
+For a MaterialX inspection, use `--output-id` with a separate directory. The CLI, `file.export` and workspace exports refuse to replace an existing `material.mtlx` with a selection because the new document would only bind the selected textures. Omit `--output-id` to re-export the complete material.
+
+The CLI checks again after cooking, before publishing any selected textures. If a competing writer wins after that check or the filesystem cannot publish the new document without replacement, the error lists the textures already written. A concurrent export can reference those same files. Check the published document before removing any of them.
+
 The `materialx` profile writes `material.mtlx` with relative texture paths and an OpenPBR surface. Color textures default to sRGB PNG, data textures to linear 16-bit PNG, and out-of-range values to floating-point EXR. Both bake profiles write tangent-space Y+ normals. A directly connected Normal node supplies its evaluated convention, including through routing dots. Other normal sources default to Y+. Use `--normal-format directx` for a Y− source or `--normal-format opengl` for Y+. OpenPBR scalar and normal inputs require linear data. Height becomes signed EXR displacement in scene units using `(height - 0.5) × displacementScale`. The CLI accepts `--displacement-scale`. MaterialX texture filenames include a hash of the output name and bytes. Re-export writes the document last and keeps earlier texture versions, so a failed export leaves the previous material usable. Outputs without an OpenPBR connection are written alongside the document and listed in `unmapped`.
 
 The named profiles choose their own file names and formats. Use `--format` and `--pattern` with plain image export. Omitting `depth` from a plain PNG export writes resolved U8 outputs at 8 bits and higher-precision outputs at 16 bits. An explicit depth applies to all selected outputs within the chosen format's limits. `--normal-format` applies to both named profiles, and `--displacement-scale` applies to MaterialX. Profile EXR files are linear. Leave the color space automatic, or choose linear or raw explicitly.
@@ -673,8 +720,8 @@ The named profiles choose their own file names and formats. Use `--format` and `
 | `file.sendToTextureCraft` | `{graph?}`: export into TextureCraft's library folder (`Documents/TextureCraft/library`), where its shelf lists it |
 | `graph.input.bind` / `graph.input.unbind` | `{identifier, resource? \| path?, linear?}` / `{identifier}`: a preview image for an input node (a mesh map exported from TextureCraft), saved in the package |
 | `file.open` | `{path}` opens `.sbs` XML or an independent `.mcraft` ZIP. Also opens a `.mcmat`'s source without a save path. Returns `warnings` for unsupported content; also in `session.inspect` as `package.warnings` |
-| `file.save` / `file.saveAs` / `file.saveCopyAs` | `{path?}` / `{path}` / `{path}`: `.sbs` writes XML and adjacent `resources/`; `.mcraft` writes a ZIP containing `package.sbs` and `resources/`. Unrecognized extensions get `.sbs` appended. Save Copy preserves the active path and modified state |
-| `file.saveAll` | Native only. `{}` saves every modified package with a writable local path and returns `{saved, withoutFile, failed}`. `saved` lists paths, `withoutFile` lists packages that need `file.saveAs`, and `failed` lists `{package, error}` entries. The original package stays active |
+| `file.save` / `file.saveAs` / `file.saveCopyAs` | `{path?}` / `{path}` / `{path}`: `.sbs` writes XML and adjacent `resources/`; `.mcraft` writes a ZIP containing `package.sbs` and `resources/`. Unrecognized extensions get `.sbs` appended. Save Copy preserves the active path and modified state. Successful saves return `{path, bytes}` and include `warnings` (strings) when the SBS contains the MaterialCraft-only built-in stroke font |
+| `file.saveAll` | Native only. `{}` saves every modified package with a writable local path and returns `{saved, withoutFile, failed, warnings}`. `saved` lists paths, `withoutFile` lists packages that need `file.saveAs`, `failed` lists `{package, error}` entries, and `warnings` lists `{path, message}` entries for successfully saved packages. The original package stays active |
 | `file.importBitmap` / `file.importVector` | `{path, name?, folder?}` imports a supported bitmap / SVG into Resources or a subfolder without adding a node. Unsaved imports and their original bytes participate in undo. `session.inspect` reports resource name, folder, file, byte count and missing status |
 | `graph.resource.add` | `{resource, document?, at?}` places a resource from the source document on the active material graph. Cross-document drops copy the asset; resource and node creation undo together |
 | `folder.properties` / `folder.attributes` | `{folder, document?}` reads Identifier/Description; add `identifier?` and/or `description?` to edit. Folder attributes persist as native SBS group identifiers and descriptions. The reserved root Resources identifier cannot change |

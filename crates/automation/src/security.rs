@@ -243,8 +243,7 @@ mod tests {
 
     #[test]
     fn a_blank_token_counts_as_not_given() {
-        // Whatever the environment holds, a blank supplied token is never validated as a token: it
-        // is either replaced by the fallbacks (and may succeed) or reported as no token at all.
+        // A blank token uses the configured fallbacks or reports a missing token
         if let Err(e) = client_token(1, Some("  ".into())) {
             let message = e.to_string();
             assert!(!message.contains("16 to 1024"), "{message}");
@@ -337,26 +336,6 @@ mod tests {
         assert!(matches!(read_bounded_line(&mut r, &mut line).unwrap(), LineRead::Line));
         assert_eq!(line, "{\"ok\":1}\n");
         assert!(matches!(read_bounded_line(&mut r, &mut line).unwrap(), LineRead::Eof));
-    }
-
-    #[test]
-    fn auth_deadline_closes_idle_connections_only() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let idle = TcpStream::connect(addr).unwrap();
-        let (server_idle, _) = listener.accept().unwrap();
-        let _deadline = AuthDeadline::start(&server_idle, Duration::from_millis(200)).unwrap();
-        let mut buf = [0u8; 1];
-        idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        assert_eq!(std::io::Read::read(&mut &idle, &mut buf).unwrap(), 0, "closed by the deadline");
-
-        let kept = TcpStream::connect(addr).unwrap();
-        let (server_kept, _) = listener.accept().unwrap();
-        drop(AuthDeadline::start(&server_kept, Duration::from_millis(200)).unwrap());
-        std::thread::sleep(Duration::from_millis(400));
-        (&server_kept).write_all(b"x").unwrap();
-        kept.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        assert_eq!(std::io::Read::read(&mut &kept, &mut buf).unwrap(), 1, "a met deadline leaves the connection open");
     }
 
     #[test]

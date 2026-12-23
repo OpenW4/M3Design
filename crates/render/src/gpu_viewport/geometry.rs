@@ -32,10 +32,20 @@ impl Geometry {
     }
 
     pub fn new(device: &wgpu::Device, scene: &Arc<Scene>) -> Option<Self> {
+        // A relief raised on the device is drawn from its own buffers, without an upload
+        if let Some(raised) = &scene.on_device {
+            return (raised.device == *device).then(|| Self {
+                scene: Arc::downgrade(scene),
+                nodes: raised.nodes.clone(),
+                vertices: raised.vertices.clone(),
+                triangles: raised.triangles.clone(),
+                node_count: raised.node_count,
+            });
+        }
+
         let mesh = &scene.mesh;
-        let positions = &mesh.positions;
         let order = scene.bvh.triangle_order();
-        if order.is_empty() || [mesh.normals.len(), mesh.tangents.len(), mesh.uvs.len()].iter().any(|&count| count != positions.len()) {
+        if order.is_empty() || [mesh.normals.len(), mesh.tangents.len(), mesh.uvs.len()].iter().any(|&count| count != mesh.positions.len()) {
             return None;
         }
 
@@ -44,61 +54,22 @@ impl Geometry {
                 return None;
             }
 
+            #[cfg(test)]
+            UPLOADED.with(|uploaded| uploaded.set(uploaded.get() + contents.len() as u64));
             Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE }))
         };
 
         // Each upload owns its bytes before the next staging array is built
-        let mut nodes: Vec<[[u32; 4]; 3]> = scene
-            .bvh
-            .depth_first_nodes()
-            .into_iter()
-            .map(|(lo, hi, range, escape)| {
-                let row = |v: materialcraft_geom::glam::Vec3| v.extend(0.0).to_array().map(f32::to_bits);
-                [row(lo), row(hi), [range.start, range.end, escape, 0]]
-            })
-            .collect();
-        mark_nearer_first(&mut nodes);
+        let nodes = node_rows(&scene.bvh);
         let node_count = u32::try_from(nodes.len()).ok()?;
         let node_buffer = storage("Viewport BVH", bytemuck::cast_slice(&nodes))?;
         drop(nodes);
 
-        let vertices: Vec<[[f32; 4]; 4]> = positions
-            .iter()
-            .enumerate()
-            .map(|(index, position)| {
-                [
-                    position.extend(0.0).to_array(),
-                    mesh.normals[index].extend(0.0).to_array(),
-                    mesh.tangents[index].to_array(),
-                    [mesh.uvs[index].x, mesh.uvs[index].y, vertex_color(mesh, index), 0.0],
-                ]
-            })
-            .collect();
+        let vertices = vertex_rows(mesh);
         let vertex_buffer = storage("Viewport vertices", bytemuck::cast_slice(&vertices))?;
         drop(vertices);
 
-        // Reverse order gives overlapping ranges the first-match behavior of Mesh::material_of
-        let mut groups = vec![0_u32; mesh.triangle_count()];
-        for part in mesh.submeshes.iter().rev() {
-            let first = (part.start / 3) as usize;
-            let end = ((part.start.saturating_add(part.count)) / 3) as usize;
-            if let Some(triangles) = groups.get_mut(first..end.min(mesh.triangle_count())) {
-                triangles.fill(part.material.min(MAX_GROUP) as u32);
-            }
-        }
-
-        // Primitive colors use the original triangle index in the low bits
-        let triangles: Option<Vec<[u32; 4]>> = order
-            .iter()
-            .map(|&index| {
-                let [a, b, c] = mesh.tri(index as usize)?;
-                let group = groups.get(index as usize).copied().unwrap_or(0);
-                Some([u32::try_from(a).ok()?, u32::try_from(b).ok()?, u32::try_from(c).ok()?, (index & PRIMITIVE_MASK) | (group << PRIMITIVE_BITS)])
-            })
-            .collect();
-        let triangles = triangles?;
-        drop(groups);
-
+        let triangles = triangle_rows(mesh, order)?;
         Some(Self {
             scene: Arc::downgrade(scene),
             nodes: node_buffer,
@@ -107,6 +78,73 @@ impl Geometry {
             node_count,
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes of geometry and relief topology uploaded on this thread
+    pub(super) static UPLOADED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The tree's nodes as the shader reads them: in depth-first order, each its box, its leaf range
+/// (or an empty one), the index after its subtree, and on the root whether the nearer-first walk fits
+pub(super) fn node_rows(bvh: &materialcraft_geom::Bvh) -> Vec<[[u32; 4]; 3]> {
+    let mut nodes: Vec<[[u32; 4]; 3]> = bvh
+        .depth_first_nodes()
+        .into_iter()
+        .map(|(lo, hi, range, escape)| {
+            let row = |v: materialcraft_geom::glam::Vec3| v.extend(0.0).to_array().map(f32::to_bits);
+            [row(lo), row(hi), [range.start, range.end, escape, 0]]
+        })
+        .collect();
+    mark_nearer_first(&mut nodes);
+    nodes
+}
+
+/// Each vertex as the shader reads it: position, normal, tangent, and UV with the packed color
+pub(super) fn vertex_rows(mesh: &materialcraft_geom::Mesh) -> Vec<[[f32; 4]; 4]> {
+    mesh.positions
+        .iter()
+        .enumerate()
+        .map(|(index, position)| {
+            [
+                position.extend(0.0).to_array(),
+                mesh.normals[index].extend(0.0).to_array(),
+                mesh.tangents[index].to_array(),
+                [mesh.uvs[index].x, mesh.uvs[index].y, vertex_color(mesh, index), 0.0],
+            ]
+        })
+        .collect()
+}
+
+/// The triangles in the tree's `order`: their corners, and their original index with their material group
+pub(super) fn triangle_rows(mesh: &materialcraft_geom::Mesh, order: &[u32]) -> Option<Vec<[u32; 4]>> {
+    let groups = material_groups(mesh);
+
+    // Primitive colors use the original triangle index in the low bits
+    order
+        .iter()
+        .map(|&index| {
+            let [a, b, c] = mesh.tri(index as usize)?;
+            let group = groups.get(index as usize).copied()?;
+            Some([u32::try_from(a).ok()?, u32::try_from(b).ok()?, u32::try_from(c).ok()?, (index & PRIMITIVE_MASK) | (group << PRIMITIVE_BITS)])
+        })
+        .collect()
+}
+
+fn material_groups(mesh: &materialcraft_geom::Mesh) -> Vec<u32> {
+    let mut groups = vec![MAX_GROUP as u32; mesh.triangle_count()];
+
+    // Reverse order gives overlapping ranges the first-match behavior of Mesh::material_of
+    for part in mesh.submeshes.iter().rev() {
+        let first = part.start.div_ceil(3) as usize;
+        let end = part.start.saturating_add(part.count).div_ceil(3) as usize;
+        if let Some(triangles) = groups.get_mut(first..end.min(mesh.triangle_count())) {
+            triangles.fill(part.material.min(MAX_GROUP) as u32);
+        }
+    }
+
+    groups
 }
 
 /// The shader walks the tree nearer child first when its held boxes cover the deepest path: the
@@ -145,7 +183,24 @@ fn fits_held_boxes(nodes: &[[[u32; 4]; 3]]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use materialcraft_geom::{SubMesh, primitives};
+
     use super::*;
+
+    #[test]
+    fn gpu_groups_match_the_mesh_for_gaps_and_unaligned_overlaps() {
+        let mut mesh = primitives::cube(1.0);
+        mesh.materials = vec!["Metal".into(), "Paint".into()];
+        mesh.submeshes =
+            vec![SubMesh { name: "Offset".into(), material: 0, start: 1, count: 6 }, SubMesh { name: "Overlap".into(), material: 1, start: 6, count: 6 }];
+        mesh.validate().unwrap();
+
+        let groups = super::material_groups(&mesh);
+        let expected: Vec<_> = (0..mesh.triangle_count()).map(|triangle| mesh.material_of(triangle)).collect();
+        let actual: Vec<_> = groups.into_iter().map(|group| (group < crate::mesh_materials::MATERIAL_GROUPS as u32).then_some(group as usize)).collect();
+
+        assert_eq!(actual, expected);
+    }
 
     /// Depth-first nodes of a tree whose left side has `inner` boxes one below the other, each
     /// with a one-triangle box on its right

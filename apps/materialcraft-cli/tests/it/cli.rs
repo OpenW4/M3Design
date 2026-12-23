@@ -38,7 +38,12 @@ fn help_and_the_version_go_to_stdout_with_exit_0() {
         assert!(got.out.contains("materialcraft-cli"), "{args:?}: {}", got.out);
     }
     let help = invoke(["--help"]).out;
+
     assert!(help.contains("Exit status:") && help.contains("128 + the signal number"), "{help}");
+
+    let export = invoke(["export", "--help"]).out;
+    assert!(export.contains("--output-id") && export.contains("--color-space") && export.contains("authored dimensions"), "{export}");
+
     for sub in SUBCOMMANDS {
         for flag in ["--help", "-h"] {
             let got = invoke([sub, flag]);
@@ -87,7 +92,8 @@ fn a_flag_given_twice_is_refused_unless_it_is_repeatable() {
     usage_error(&["new", "pbr", "o.sbs", "--size", "8", "--size", "9"]);
     usage_error(&["render", "sample", "o.png", "--hq", "--hq"]);
     usage_error(&["mcp", "--read-root", "a", "--automation-read-root", "b"]);
-    // `--set` and `--input` repeat: clap takes both, and the graph then refuses the unknown inputs (exit 1).
+
+    // Repeated `--set` and `--input` flags reach graph validation
     let got = invoke(["cook", "sample", "--set", "a=1", "--set", "b=2"]);
     assert_eq!(got.code, 1, "{}", got.err);
     assert!(got.err.starts_with("error: --set a: "), "{}", got.err);
@@ -103,6 +109,11 @@ fn bad_values_conflicts_and_missing_arguments_are_refused_before_any_file_is_wri
         (vec!["new", "pbr", o, "--size", "big"], "--size"),
         (vec!["export", "sample", o, "--depth", "12"], "8, 16 or 32"),
         (vec!["export", "sample", o, "--format", "gif"], "--format"),
+        (vec!["export", "sample", o, "--output-id", ""], "--output-id"),
+        (vec!["export", "sample", o, "--color-space", "=linear"], "--color-space"),
+        (vec!["export", "sample", o, "--color-space", "basecolor=cmyk"], "--color-space"),
+        (vec!["export", "sample", o, "--color-space", "a=linear", "--color-space", "a=raw"], "more than once"),
+        (vec!["export", "sample", o, "--output-id", "a", "--color-space", "b=raw"], "not selected"),
         (vec!["export", "sample", o, "--profile", "everything"], "--profile"),
         (vec!["export", "sample", o, "--size", "0x5"], "pixels or WIDTHxHEIGHT"),
         (vec!["export", "sample", o, "--normal-format", "opengl"], "--profile"),
@@ -136,6 +147,7 @@ fn bad_values_conflicts_and_missing_arguments_are_refused_before_any_file_is_wri
     }
     assert!(!out.exists());
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -144,9 +156,11 @@ fn a_value_starting_with_a_dash_is_written_after_a_double_dash_and_negative_numb
     let got = invoke(["info", "--", "-odd.sbs"]);
     assert_eq!(got.code, 1);
     assert!(got.err.contains("-odd.sbs"), "{}", got.err);
-    // A value flag never takes the next flag as its value.
+
+    // A value flag must leave the next flag unconsumed
     usage_error(&["render", "sample", "o.png", "--scene", "--hq"]);
-    // Angles are negative where they mean something.
+
+    // Angle arguments accept negative values
     let dir = workdir("negative");
     let png = dir.join("n.png");
     let got = invoke(argv(&[&"render", &"sample", &png, &"--size", &"16x16", &"--yaw", &"-30", &"--pitch", &"-10"]));
@@ -189,6 +203,123 @@ fn new_run_publish_and_export_through_files() {
 }
 
 #[test]
+fn export_selects_maps_and_controls_stored_color() {
+    let dir = workdir("export-color");
+    let source = package(&dir, "source.sbs");
+    let all = dir.join("all");
+    let one = dir.join("one");
+    let override_only = dir.join("override");
+    let read = |folder: &std::path::Path| materialcraft_engine::formats::decode(&std::fs::read(folder.join("basecolor.png")).unwrap(), true).unwrap();
+
+    let default = invoke(argv(&[&"export", &source, &all, &"--pattern", &"$(identifier)"]));
+    let linear = invoke(argv(&[&"export", &source, &one, &"--pattern", &"$(identifier)", &"--output-id", &"basecolor", &"--color-space", &"basecolor=Linear"]));
+    let raw = invoke(argv(&[&"export", &source, &override_only, &"--pattern", &"$(identifier)", &"--color-space", &"basecolor=raw"]));
+
+    assert_eq!(default.code, 0, "{}", default.err);
+    assert_eq!(linear.code, 0, "{}", linear.err);
+    assert_eq!(raw.code, 0, "{}", raw.err);
+    assert_eq!(std::fs::read_dir(&all).unwrap().count(), 6);
+    assert_eq!(std::fs::read_dir(&one).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&override_only).unwrap().count(), 6);
+
+    // Compare stored values before any sRGB decoding
+    let image = read(&all);
+    assert_eq!((image.width(), image.height()), (16, 16));
+    assert!((image.get(0, 0, false)[0] - 0.735).abs() < 0.01);
+    assert!((read(&one).get(0, 0, false)[0] - 0.5).abs() < 0.01);
+    assert!((read(&override_only).get(0, 0, false)[0] - 0.5).abs() < 0.01);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn maps_profile_reports_each_selected_encoding_and_size() {
+    let dir = workdir("export-profile");
+    let source = package(&dir, "source.sbs");
+    let folder = dir.join("maps");
+
+    let got = invoke([
+        "export",
+        source.to_str().unwrap(),
+        folder.to_str().unwrap(),
+        "--profile",
+        "maps",
+        "--size",
+        "32x16",
+        "--output-id",
+        "basecolor",
+        "--output-id",
+        "roughness",
+        "--color-space",
+        "basecolor=raw",
+        "--color-space",
+        "roughness=srgb",
+    ]);
+
+    assert_eq!(got.code, 0, "{}", got.err);
+
+    let report: serde_json::Value = serde_json::from_str(&got.out).unwrap();
+    let maps = report["maps"].as_array().unwrap();
+
+    assert_eq!(maps.len(), 2);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+
+    for (id, space) in [("basecolor", "linear"), ("roughness", "srgb")] {
+        let map = maps.iter().find(|map| map["identifier"] == id).unwrap();
+        assert_eq!(map["colorSpace"], space);
+        assert_eq!(map["size"], serde_json::json!([32, 16]));
+        assert!(folder.join(map["file"].as_str().unwrap()).is_file());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn selected_materialx_export_preserves_an_existing_document() {
+    let dir = workdir("export-selected-materialx");
+    let source = package(&dir, "source.sbs");
+    let folder = dir.join("published");
+    let export =
+        |target: &std::path::Path| invoke(["export", source.to_str().unwrap(), target.to_str().unwrap(), "--profile", "materialx", "--output-id", "basecolor"]);
+    let first = invoke(["export", source.to_str().unwrap(), folder.to_str().unwrap(), "--profile", "materialx"]);
+
+    assert_eq!(first.code, 0, "{}", first.err);
+
+    let document = folder.join("material.mtlx");
+    let before = std::fs::read(&document).unwrap();
+    let count = std::fs::read_dir(&folder).unwrap().count();
+    let refused = export(&folder);
+
+    assert_ne!(refused.code, 0);
+    assert!(refused.err.contains("material.mtlx"), "{}", refused.err);
+    assert_eq!(std::fs::read(document).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), count);
+
+    let separate = export(&dir.join("inspection"));
+    assert_eq!(separate.code, 0, "{}", separate.err);
+
+    let report: serde_json::Value = serde_json::from_str(&separate.out).unwrap();
+    assert_eq!(report["maps"].as_array().unwrap().len(), 1);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unknown_export_outputs_leave_the_destination_untouched() {
+    let dir = workdir("export-unknown");
+    let source = package(&dir, "source.sbs");
+    let folder = dir.join("never");
+
+    for (flag, value) in [("--output-id", "missing"), ("--color-space", "missing=raw")] {
+        let got = invoke(argv(&[&"export", &source, &folder, &flag, &value]));
+
+        assert_eq!(got.code, 1, "{}", got.err);
+        assert!(got.err.contains("no output `missing`"), "{}", got.err);
+        assert!(!folder.exists());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn an_output_that_would_replace_an_input_is_refused_without_in_place() {
     let dir = workdir("replace");
     let source = package(&dir, "a.sbs");
@@ -196,7 +327,8 @@ fn an_output_that_would_replace_an_input_is_refused_without_in_place() {
     let before = std::fs::read(&source).unwrap();
     let again = dir.join(".").join("a.sbs");
     let again = again.to_str().unwrap();
-    // Without its extension, `-o` names the same file: the engine appends `.sbs` (`package_path`)
+
+    // The engine's default extension still makes this the input path
     let stem = dir.join("a");
     let stem = stem.to_str().unwrap();
     for args in
@@ -206,7 +338,8 @@ fn an_output_that_would_replace_an_input_is_refused_without_in_place() {
         assert!(message.contains("would replace"), "{args:?}: {message}");
     }
     assert_eq!(std::fs::read(&source).unwrap(), before, "a refused command changes nothing");
-    // `--in-place` lets only `run -o` replace; it needs an -o that is the input.
+
+    // In-place replacement requires the input path as the output
     let got = invoke(["run", a, "graph.cook", "-o", a, "--in-place"]);
     assert_eq!(got.code, 0, "{}", got.err);
     let elsewhere = dir.join("b.sbs");
@@ -286,12 +419,14 @@ fn the_launchers_nightly_protocol_is_refused_before_any_subcommand() {
 fn a_path_that_is_not_valid_unicode_reaches_the_command() {
     use std::os::unix::ffi::OsStringExt;
     let dir = workdir("non-unicode");
-    // `render` writes through `Path`: it works.
+
+    // Render uses the operating system path directly
     let png = dir.join(OsString::from_vec(b"caf\xe9.png".to_vec()));
     let got = invoke(argv(&[&"render", &"sample", &png, &"--size", &"8x8"]));
     assert_eq!(got.code, 0, "{}", got.err);
     assert!(png.exists());
-    // The engine's commands take their paths as JSON text: the command says so and names the file.
+
+    // JSON command paths require Unicode
     let input = dir.join(OsString::from_vec(b"in-\xff.sbs".to_vec()));
     let got = invoke(argv(&[&"info", &input]));
     assert_eq!(got.code, 1);
@@ -327,13 +462,15 @@ fn the_port_checks_refuse_before_any_file_is_written() {
     let out = dir.join("out.sbs");
     let out = out.to_str().unwrap();
     assert!(usage_error(&["new", "bogus", out]).contains("is not a template"));
-    // clap requires --profile for the scale; with a named profile that isn't materialx, the scale is refused
+
+    // Only the MaterialX profile accepts a displacement scale
     assert!(usage_error(&["export", a, "dir", "--profile", "maps", "--displacement-scale", "2"]).contains("MaterialX"));
     assert!(usage_error(&["mcp", "--when-closed", "later"]).contains("launch, headless or error"));
     assert!(usage_error(&["mcp", "--headless", "--when-closed", "error"]).contains("--when-closed"));
     assert!(usage_error(&["mcp", "--bridge", "9878", "--when-closed", "error"]).contains("--when-closed"));
     assert!(usage_error(&["cook", a, "--full", "--size", "16"]).contains("--full applies to a graph cook"));
-    // Refused by the parser: a material that doesn't exist is not read, so the usage error is the one reported
+
+    // The usage error takes precedence over the missing input file
     assert!(usage_error(&["cook", "missing.mcmat", "--full"]).contains("--full applies to a graph cook"));
     assert!(!dir.join("out.sbs").exists());
     std::fs::remove_dir_all(dir).unwrap();
@@ -407,5 +544,79 @@ fn a_displacement_scale_in_range_is_accepted() {
     let got =
         invoke([OsString::from("export"), source.into(), folder.into(), "--profile".into(), "materialx".into(), "--displacement-scale".into(), "0".into()]);
     assert_ne!(got.code, 2, "{}", got.err);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn info_reports_missing_library_references_as_warnings() {
+    use materialcraft_engine::core::{Graph, GraphInstance, Package};
+
+    let dir = workdir("missing-library-info");
+    let path = dir.join("missing.sbs");
+    let mut graph = Graph::new("Caller");
+    let id = graph.add_node("graph_instance", [0.0; 2]);
+    graph.node_mut(id).unwrap().instance = Some(GraphInstance {
+        label: String::new(),
+        package: "sbs://materialcraft-test-missing-library.sbs".into(),
+        graph: "Missing".into(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        defaults: Default::default(),
+    });
+    let mut package = Package::new("Missing reference");
+    package.graphs.push(graph);
+    std::fs::write(&path, materialcraft_engine::formats::sbs::write_sbs(&package).unwrap()).unwrap();
+
+    let got = invoke(argv(&[&"info", &path]));
+    let info: serde_json::Value = serde_json::from_str(&got.out).unwrap();
+
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(info["package"]["warnings"].as_array().is_some_and(|warnings| !warnings.is_empty()));
+    assert!(invoke(["--help"]).out.contains("load warning"));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn run_output_warns_when_sbs_uses_the_builtin_font() {
+    let dir = workdir("font-run");
+    let path = dir.join("text.sbs");
+    let got = invoke(argv(&[
+        &"run",
+        &"sample",
+        &"graph.node.add",
+        &r#"{"def":"text","params":{"text":"Test","fontdata":"materialcraft://font/stroke"}}"#,
+        &"-o",
+        &path,
+    ]));
+
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(path.is_file());
+    assert!(got.err.contains("built-in stroke font"));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn batch_output_warns_when_sbs_uses_the_builtin_font() {
+    let dir = workdir("font-batch");
+    let script = dir.join("script.json");
+    let path = dir.join("text.sbs");
+    std::fs::write(
+        &script,
+        serde_json::to_vec(&serde_json::json!({
+            "steps": [{"id": "graph.node.add", "params": {"def": "text", "params": {"text": "Test", "fontdata": "materialcraft://font/stroke"}}}],
+            "save": path,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let got = invoke(argv(&[&"batch", &script]));
+
+    assert_eq!(got.code, 0, "{}", got.err);
+    assert!(path.is_file());
+    assert!(got.err.contains("built-in stroke font"));
+
     std::fs::remove_dir_all(dir).unwrap();
 }
